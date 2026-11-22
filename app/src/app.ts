@@ -1,3 +1,4 @@
+import { walletActivityView } from "./activity.ts";
 import { createSolanaRpc } from "@solana/rpc";
 import { signAndSubmitReviewedTransaction } from "catalyst-sdk/src/submit";
 import {
@@ -1337,6 +1338,8 @@ async function showDiff() {
 function setMode(next: "scan" | "diff", refresh = false) {
   if (actionState && ["AWAITING_SIGNATURE", "SUBMITTING", "FINALIZING"].includes(actionState)) return;
   receipts.hidden = true;
+  activity.hidden = true;
+  document.querySelector("#activity-tab")!.classList.remove("selected");
   document.querySelector("#receipts-tab")!.classList.remove("selected");
   invalidateReview();
   mode = next;
@@ -1645,6 +1648,7 @@ async function holdingsPanel(
   signal: AbortSignal,
   prefetched?: ObjectValue,
 ): Promise<HTMLElement | undefined> {
+  activityOwner = owner;
   const yours = owner === connected?.account.address;
   let wallet = prefetched;
   if (!wallet) {
@@ -2511,6 +2515,19 @@ type Receipt = {
   mint?: string;
   permissionId?: string;
 };
+const activity = document.querySelector<HTMLElement>("#activity")!;
+let activityOwner = "";
+const activityView = walletActivityView(activity);
+document.querySelector<HTMLButtonElement>("#activity-tab")!.onclick = () => {
+  if (actionState && ["AWAITING_SIGNATURE", "SUBMITTING", "FINALIZING"].includes(actionState)) return;
+  results.hidden = true;
+  diff.hidden = true;
+  receipts.hidden = true;
+  activity.hidden = false;
+  for (const tab of document.querySelectorAll(".tabs button")) tab.classList.remove("selected");
+  document.querySelector("#activity-tab")!.classList.add("selected");
+  void activityView(activityOwner || connected?.account.address || lookupInput.value.trim());
+};
 const receipts = document.querySelector<HTMLElement>("#receipts")!;
 const kept = (): Receipt[] => {
   try {
@@ -2531,6 +2548,7 @@ document.querySelector<HTMLButtonElement>("#receipts-tab")!.onclick = () => {
   results.hidden = true;
   diff.hidden = true;
   receipts.hidden = false;
+  activity.hidden = true;
   for (const tab of document.querySelectorAll(".tabs button")) tab.classList.remove("selected");
   document.querySelector("#receipts-tab")!.classList.add("selected");
   const list = kept();
@@ -3309,6 +3327,9 @@ function checkWallet(address: string, push = true) {
 function home() {
   request?.abort();
   lookupInput.value = "";
+  activityOwner = "";
+  activity.hidden = true;
+  document.querySelector("#activity-tab")!.classList.remove("selected");
   input.value = "";
   notice.replaceChildren();
   receipts.hidden = true;

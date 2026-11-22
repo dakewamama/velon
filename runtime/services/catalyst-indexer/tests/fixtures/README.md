@@ -180,3 +180,14 @@ native control/recompilation corpus. These tests use the existing Mollusk fixtur
 runtime; they do not establish current mainnet runtime feature coverage, account
 incarnation attribution, historical completeness or mainnet action execution.
 The read-only capture contains no user grant. No funds were used.
+
+## Executed Devnet wallet payment
+
+`devnet-wallet-payment.json` is the finalized JSON RPC transaction captured during
+Velon's controlled Devnet subscription journey on 2026-11-22. Cluster genesis:
+`EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG`, slot `525008564`, signature
+`bvebn8jfo7Xf4bA571kGFwA5DQA2W2dwmnqFYBheuUE8sBJ1yEuQ88CnWB6mvJP8VeFruZwhSR4yS5rUjNhJ7Ni`.
+It records a 40-base-unit payment between disposable test accounts, with actual
+pre/post token balances and native invocation logs. It contains public transaction
+evidence only. It proves this executed Devnet example, not mainnet compatibility,
+merchant identity, complete history or historical permission incarnation.

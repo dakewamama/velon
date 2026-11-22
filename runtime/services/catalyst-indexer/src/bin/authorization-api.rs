@@ -137,6 +137,25 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             .await?;
             println!("{}", serde_json::to_string(&result)?);
         }
+        [command, cluster, address] if command == "wallet-history" => {
+            let result = journal
+                .wallet_activity(cluster, address.parse()?, Default::default())
+                .await?;
+            println!("{}", serde_json::to_string(&result)?);
+        }
+        [command, cluster, address, before] if command == "wallet-history" => {
+            let result = journal
+                .wallet_activity(
+                    cluster,
+                    address.parse()?,
+                    catalyst_indexer::history::Page {
+                        limit: None,
+                        before: Some(before.clone()),
+                    },
+                )
+                .await?;
+            println!("{}", serde_json::to_string(&result)?);
+        }
         [command, cluster, address] if command == "history" => {
             let result = journal
                 .activity(cluster, address.parse()?, Default::default())

@@ -243,3 +243,22 @@ is made that this repository already implements the full cross-protocol closed l
 or that no other public or private implementation exists.
 
 Sources and reuse decisions are recorded in [SOURCE_LEDGER.md](docs/research/SOURCE_LEDGER.md).
+
+## Wallet activity
+
+The Activity view queries the existing finalized transaction journal independently of
+current permissions. It preserves failed and uninterpreted transactions, exact integer
+balance changes, signer evidence, referenced programs and available invocation logs.
+SOL changes include fees and rent. Token changes require consistent pre/post mint,
+owner and decimals; account creation, closure and ambiguous ownership stay unresolved.
+A possible swap is a balance-based inference, not verified protocol interpretation.
+Merchant identity and historical permission attribution remain unverified.
+
+`POST /api/live/activity` accepts `{owner, before?}` with a retained signature cursor.
+A fresh read collects at most 25 signatures per source for the wallet and two current
+token accounts. Older retained rows are paginated without recollection. This is not
+an archival ledger: additional token accounts, closed accounts, provider failures and
+uncollected older transactions remain visible coverage limitations. Previously retained
+transactions gain token-owner index entries when reingested; raw evidence is unchanged.
+The route has its own gateway budget (6 requests per visitor/minute, 60 globally),
+shares the existing RPC limiter and never signs or submits a transaction.

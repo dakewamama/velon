@@ -557,6 +557,79 @@ if (process.env.RPC_URL) {
       return Response.json({ error: "The delegation's history could not be read." }, { status: 502 });
     }
   };
+  // Reuse the retained journal; collection is bounded and never claims archival coverage.
+  const activityReads = new Map<string, { at: number; read: Promise<Response> }>();
+  const walletActivity: Live["walletActivity"] = async (owner, before) => {
+    const key = `${owner}:${before ?? "tip"}`;
+    const now = Date.now();
+    for (const [key, value] of activityReads) if (now - value.at > 30000) activityReads.delete(key);
+    let cached = activityReads.get(key);
+    if (!cached) {
+      const read = (async () => {
+        let collectionError = false;
+        let tokenAccountsNotScanned: number | null = null;
+        if (!before) {
+          // Owner history alone misses incoming transfers that only name a token account.
+          // Limit each read to three sources; expose the remainder rather than hide gaps.
+          let sources = [owner];
+          try {
+            const found = await tokenAccounts(owner);
+            const accounts = [...new Set(found.entries.map((entry) => entry.source))].sort();
+            sources = [owner, ...accounts.slice(0, 2)];
+            tokenAccountsNotScanned = Math.max(0, accounts.length - 2) + found.skipped;
+          } catch {
+            collectionError = true;
+          }
+          await Promise.all(
+            sources.map(async (source) => {
+              try {
+                const collected = object(
+                  readJson(
+                    await run(
+                      [
+                        binary,
+                        "history-recent",
+                        source,
+                        "1",
+                        process.env.HISTORY_SOURCE_ID ?? "configured-rpc",
+                      ],
+                      20000,
+                    ),
+                  ),
+                );
+                if (text(collected.cluster) !== cluster) throw new Error("Activity cluster mismatch");
+              } catch {
+                collectionError = true;
+              }
+            }),
+          );
+        }
+        const args = [binary, "wallet-history", cluster, owner, ...(before ? [before] : [])];
+        const body = object(readJson(await run(args, 10000)));
+        return new Response(
+          writeJson({
+            ...body,
+            collectionError,
+            discovery: {
+              tokenAccountsNotScanned,
+              closedTokenAccounts: "unresolved",
+              olderTransactions: "not_backfilled",
+              complete: false,
+            },
+          }),
+          { headers: { "Cache-Control": "no-store", "Content-Type": "application/json" } },
+        );
+      })();
+      cached = { at: now, read };
+      activityReads.set(key, cached);
+      read.catch(() => activityReads.delete(key));
+    }
+    try {
+      return (await cached.read).clone();
+    } catch {
+      return Response.json({ error: "Wallet activity evidence could not be read." }, { status: 502 });
+    }
+  };
   const owned: Live["owned"] = async (owner) => {
     try {
       const [{ entries, skipped }, subscriptions] = await Promise.all([
@@ -892,7 +965,7 @@ if (process.env.RPC_URL) {
       return Response.json({ error: "Token names could not be read." }, { status: 502 });
     }
   };
-  live = { observe, owned, holdings, history, plan: planInfo, metadata };
+  live = { observe, owned, holdings, history, walletActivity, plan: planInfo, metadata };
   // Public clusters refuse browser-origin RPC, so a local console relays the methods it needs.
   // The hosted bench does the same in deploy/gateway.ts; keep the two lists in step.
   if (process.env.RPC_RELAY === "1") {

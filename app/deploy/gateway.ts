@@ -58,6 +58,7 @@ const limits = {
   send: { each: 6, all: 60 },
   observe: { each: 60, all: 600 },
   read: { each: 60, all: 300 },
+  activity: { each: 6, all: 60 },
   rpc: { each: 240, all: 2400 },
 } as const;
 type Kind = keyof typeof limits;
@@ -87,6 +88,7 @@ function kind(method: string, path: string, rpc: boolean): Kind | undefined {
   if (/\/actions\/(revoke|cancel)\//.test(path)) return "revoke";
   // Each observation runs the runtime and reads the cluster; each wallet read lists its accounts.
   if (path === "/api/live/spl/observe") return "observe";
+  if (path === "/api/live/activity") return "activity";
   if (
     path === "/api/live/spl/owned" ||
     path === "/api/live/wallet" ||

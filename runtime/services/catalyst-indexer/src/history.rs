@@ -20,6 +20,7 @@ use sqlx::Row;
 use std::{collections::BTreeSet, time::Duration};
 
 pub mod blocks;
+pub mod wallet;
 
 const PAGE: usize = 25;
 const INVALID: Error = Error::InvalidObservation("invalid historical transaction evidence");
@@ -89,6 +90,22 @@ fn keys(raw: &Value) -> Result<BTreeSet<String>, Error> {
     }
     if keys.is_empty() {
         return Err(INVALID);
+    }
+    // Token owners need not appear in the message's account keys (incoming pulls).
+    // This is an address association from RPC evidence, not proof of authority.
+    for field in ["preTokenBalances", "postTokenBalances"] {
+        if let Some(balances) = raw
+            .pointer(&format!("/meta/{field}"))
+            .and_then(Value::as_array)
+        {
+            for balance in balances {
+                if let Some(owner) = balance.get("owner").and_then(Value::as_str)
+                    && owner.parse::<Pubkey>().is_ok()
+                {
+                    keys.insert(owner.into());
+                }
+            }
+        }
     }
     Ok(keys)
 }

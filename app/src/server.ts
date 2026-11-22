@@ -15,6 +15,7 @@ export type Live = {
   owned?: (owner: string) => Promise<Response>;
   /// A Subscriptions delegation's past charges and lifecycle, from the cluster's finalized transactions.
   history?: (delegation: string) => Promise<Response>;
+  walletActivity?: (owner: string, before?: string) => Promise<Response>;
   /// What subscribing to a Subscriptions plan allows, read from the plan account at finality.
   plan?: (plan: string) => Promise<Response>;
   /// The wallet's SOL balance and every token account, as the RPC reports them. Display only.
@@ -75,6 +76,7 @@ export function createServer(
       const owned = url.pathname === "/api/live/spl/owned" ? live?.owned : undefined;
       const holdings = url.pathname === "/api/live/wallet" ? live?.holdings : undefined;
       const history = url.pathname === "/api/live/history" ? live?.history : undefined;
+      const walletActivity = url.pathname === "/api/live/activity" ? live?.walletActivity : undefined;
       const planRead = url.pathname === "/api/live/plan" ? live?.plan : undefined;
       const metadata = url.pathname === "/api/live/tokens" ? live?.metadata : undefined;
       const discover = url.pathname === "/api/live/spl/delegated" ? live?.discover : undefined;
@@ -100,6 +102,7 @@ export function createServer(
           !owned &&
           !holdings &&
           !history &&
+          !walletActivity &&
           !planRead &&
           !metadata &&
           !discover &&
@@ -121,6 +124,7 @@ export function createServer(
         owned ||
         holdings ||
         history ||
+        walletActivity ||
         planRead ||
         metadata ||
         relay
@@ -167,10 +171,30 @@ export function createServer(
           ? new Response("Test approval takes no input", { status: 400 })
           : approve();
       if (
-        (verify || observePath || fund || owned || holdings || history || planRead) &&
+        (verify || observePath || fund || owned || holdings || history || walletActivity || planRead) &&
         request.headers.get("Content-Type")?.split(";")[0]?.trim().toLowerCase() !== "application/json"
       )
         return new Response("JSON body required", { status: 415 });
+      if (walletActivity) {
+        let input: Record<string, unknown>;
+        try {
+          input = JSON.parse(await request.text());
+        } catch {
+          return new Response("Invalid JSON", { status: 400 });
+        }
+        if (
+          !input ||
+          typeof input !== "object" ||
+          Array.isArray(input) ||
+          Object.keys(input).some((key) => key !== "owner" && key !== "before") ||
+          typeof input.owner !== "string" ||
+          !isAddress(input.owner) ||
+          (input.before !== undefined &&
+            (typeof input.before !== "string" || !/^[1-9A-HJ-NP-Za-km-z]{64,88}$/.test(input.before)))
+        )
+          return new Response("Wallet address and optional signature cursor required", { status: 400 });
+        return walletActivity(input.owner, input.before as string | undefined);
+      }
       if (observePath || fund || owned || holdings || history || planRead) {
         // Only a validated address leaves this handler; the launcher builds everything else.
         // An observation names one account, or a batch of a wallet's accounts observed together.

@@ -489,3 +489,43 @@ test("a cancel takes the same path as a revoke, under its own action header only
   expect((await fetch(new URL(cancelPath, server.url), as("cancel"))).status).toBe(200);
   expect(received).toEqual(["POST", cancelPath.slice(4)]);
 });
+
+test("wallet activity validates owner and cursor without enabling arbitrary native commands", async () => {
+  const calls: unknown[] = [];
+  const server = createServer("http://127.0.0.1:1", [], 0, "127.0.0.1", null, {
+    walletActivity: async (owner, before) => {
+      calls.push([owner, before]);
+      return Response.json({ complete: false });
+    },
+  });
+  servers.push(server);
+  const url = `${server.url}api/live/activity`;
+  const post = (
+    body: unknown,
+    headers = { "X-Velon-Action": "observe", "Content-Type": "application/json" },
+  ) => fetch(url, { method: "POST", headers, body: JSON.stringify(body) });
+  const owner = "1".repeat(32),
+    before = "1".repeat(64);
+  expect((await post({ owner })).status).toBe(200);
+  expect((await post({ owner, before })).status).toBe(200);
+  for (const input of [
+    { owner: "bad" },
+    { owner, before: "--help" },
+    { owner, limit: 10000 },
+    null,
+    [],
+    { owner, before: null },
+  ])
+    expect((await post(input)).status).toBe(400);
+  expect((await post({ owner }, { "X-Velon-Action": "", "Content-Type": "application/json" })).status).toBe(
+    403,
+  );
+  expect((await post({ owner }, { "X-Velon-Action": "observe", "Content-Type": "text/plain" })).status).toBe(
+    415,
+  );
+  expect((await fetch(url)).status).toBe(405);
+  expect(calls).toEqual([
+    [owner, undefined],
+    [owner, before],
+  ]);
+});
