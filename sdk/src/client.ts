@@ -226,6 +226,26 @@ export interface CompactRevokeEvidence {
   observation?: Record<string, unknown>;
 }
 
+export interface ProofProvenance {
+  label: string;
+  verifier_kind: string;
+  source_repo: string;
+  source_commit: string;
+  toolchain: string;
+  proof_theorem: string | null;
+  proof_axioms: string[];
+  equiv_commit: string | null;
+  artifact_url: string | null;
+  registered_by_tenant: string;
+  created_at: number;
+}
+
+export interface ProgramAttestation {
+  status: "certified" | "mismatch" | "uncatalogued";
+  matched_registry_id: string | null;
+  proof_provenance: ProofProvenance | null;
+}
+
 export interface ProgramIdentityResponse {
   cluster: string;
   program_id: string;
@@ -234,12 +254,51 @@ export interface ProgramIdentityResponse {
   observed_slot: number;
   upgrade_authority: string | null;
   immutable: boolean;
+  unpadded_elf_hash: string;
   catalogued: boolean;
-  unpadded_elf_hash?: string;
   identity: ExecutableIdentity;
   runtime: RuntimeEvidence;
   runtime_warnings: string[];
-  attestation?: Record<string, unknown>;
+  attestation: ProgramAttestation;
+}
+
+export interface RegisterAttestationRequest {
+  cluster?: string;
+  programId: string;
+  label: string;
+  verifierKind: string;
+  expectedUnpaddedElfHash: string;
+  expectedLoadedTextHash: string;
+  expectedLoadedRoHash: string;
+  expectedSbpfVersion: 0 | 3;
+  sourceRepo: string;
+  sourceCommit: string;
+  toolchain: string;
+  proofTheorem?: string;
+  proofAxioms?: string[];
+  equivCommit?: string;
+  artifactUrl?: string;
+}
+
+export interface RegisteredAttestationView {
+  id: string;
+  cluster: string;
+  program_id: string;
+  label: string;
+  verifier_kind: string;
+  expected_unpadded_elf_hash: string;
+  expected_loaded_text_hash: string;
+  expected_loaded_ro_hash: string;
+  expected_sbpf_version: number;
+  source_repo: string;
+  source_commit: string;
+  toolchain: string;
+  proof_theorem: string | null;
+  proof_axioms: string[];
+  equiv_commit: string | null;
+  artifact_url: string | null;
+  registered_by_tenant: string;
+  created_at: number;
 }
 
 export interface CreateMonitorRequest {
@@ -535,6 +594,34 @@ export class VelonClient {
       "GET",
       `/v1/programs/${encodeURIComponent(programId)}/identity`,
       undefined,
+      signal,
+    );
+  }
+
+  async registerProgramAttestation(
+    params: RegisterAttestationRequest,
+    signal?: AbortSignal,
+  ): Promise<RegisteredAttestationView> {
+    return this.request<RegisteredAttestationView>(
+      "POST",
+      "/v1/programs/attestations",
+      {
+        ...(params.cluster ? { cluster: params.cluster } : {}),
+        program_id: params.programId,
+        label: params.label,
+        verifier_kind: params.verifierKind,
+        expected_unpadded_elf_hash: params.expectedUnpaddedElfHash,
+        expected_loaded_text_hash: params.expectedLoadedTextHash,
+        expected_loaded_ro_hash: params.expectedLoadedRoHash,
+        expected_sbpf_version: params.expectedSbpfVersion,
+        source_repo: params.sourceRepo,
+        source_commit: params.sourceCommit,
+        toolchain: params.toolchain,
+        ...(params.proofTheorem ? { proof_theorem: params.proofTheorem } : {}),
+        ...(params.proofAxioms ? { proof_axioms: params.proofAxioms } : {}),
+        ...(params.equivCommit ? { equiv_commit: params.equivCommit } : {}),
+        ...(params.artifactUrl ? { artifact_url: params.artifactUrl } : {}),
+      },
       signal,
     );
   }

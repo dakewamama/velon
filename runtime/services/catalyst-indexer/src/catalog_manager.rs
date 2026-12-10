@@ -194,6 +194,29 @@ impl CatalogManager {
         }
     }
 
+    pub fn watched_programs(&self) -> Vec<Pubkey> {
+        self.extra_programs
+            .lock()
+            .expect("extra_programs lock")
+            .clone()
+    }
+
+    /// Enroll all programs currently persisted in `certified_programs` into the 60s ProgramData poller.
+    pub async fn load_certified_programs(&self) -> Result<usize, Error> {
+        let rows: Vec<(String,)> =
+            sqlx::query_as("SELECT DISTINCT program_id FROM certified_programs")
+                .fetch_all(self.journal.pool())
+                .await?;
+        let mut count = 0;
+        for (raw,) in rows {
+            if let Ok(program_id) = raw.parse::<Pubkey>() {
+                self.watch_program(program_id);
+                count += 1;
+            }
+        }
+        Ok(count)
+    }
+
     pub fn seed_observed(&self, state: ObservedProgramState) {
         let mut guard = self.tracked.lock().expect("tracked lock");
         guard.insert(state.program_id, state);
@@ -322,6 +345,7 @@ impl CatalogManager {
     /// Poll ProgramData 45-byte headers for every tracked program and refresh features on epoch flip.
     /// Returns any detected `program.upgraded` or `program.authority_changed` events immediately.
     pub async fn poll_once(&self) -> Result<Vec<ProgramUpgradeEvent>, Error> {
+        let _ = self.load_certified_programs().await;
         let cluster = self.client.get_genesis_hash().await?.to_string();
         if let Ok((epoch, _)) = self
             .feature_cache
@@ -447,7 +471,8 @@ impl CatalogManager {
                             .map(|k| k.to_string()),
                         observed_slot,
                     });
-                } else if authority_changed {
+                }
+                if authority_changed {
                     events.push(ProgramUpgradeEvent {
                         kind: "program.authority_changed".into(),
                         cluster: cluster.clone(),

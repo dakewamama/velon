@@ -114,6 +114,10 @@ impl Catalog {
             .any(|known| known.cluster == cluster && &known.program_id == program_id)
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.versions.is_empty()
+    }
+
     pub fn resolve(
         &self,
         cluster: &str,

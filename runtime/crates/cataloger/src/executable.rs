@@ -54,6 +54,17 @@ fn bytes(hash: &mut Sha256, value: &[u8]) {
     hash.update(value);
 }
 
+/// SHA-256 of an ELF binary with trailing zero padding (Loader-v3 ProgramData slack) trimmed.
+/// Matches `solana-verify` and allows attesting an on-chain ProgramData account directly
+/// against a reproducible `.so` build artifact (including `lean-svm` sBPF v3 builds).
+pub fn unpadded_elf_hash(elf: &[u8]) -> String {
+    let end = elf
+        .iter()
+        .rposition(|byte| *byte != 0)
+        .map_or(0, |index| index + 1);
+    format!("sha256:{:x}", Sha256::digest(&elf[..end]))
+}
+
 /// Domain-separated hash of the loader config and syscall registry defining the runtime environment.
 pub fn environment_hash<C: ContextObject>(loader: &BuiltinProgram<C>) -> String {
     let config = loader.get_config();

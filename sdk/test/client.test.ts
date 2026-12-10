@@ -228,6 +228,32 @@ test("VelonClient covers inspect, diff, dual-verified revokeAndVerify, compact e
           { headers },
         );
       }
+      if (req.method === "POST" && url.pathname === "/v1/programs/attestations") {
+        const body = (await req.json()) as Record<string, unknown>;
+        return Response.json(
+          {
+            id: "att_1",
+            cluster: "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d",
+            program_id: body.program_id,
+            label: body.label,
+            verifier_kind: body.verifier_kind,
+            expected_unpadded_elf_hash: body.expected_unpadded_elf_hash,
+            expected_loaded_text_hash: body.expected_loaded_text_hash,
+            expected_loaded_ro_hash: body.expected_loaded_ro_hash,
+            expected_sbpf_version: body.expected_sbpf_version,
+            source_repo: body.source_repo,
+            source_commit: body.source_commit,
+            toolchain: body.toolchain,
+            proof_theorem: body.proof_theorem ?? null,
+            proof_axioms: body.proof_axioms ?? [],
+            equiv_commit: body.equiv_commit ?? null,
+            artifact_url: body.artifact_url ?? null,
+            registered_by_tenant: "acme",
+            created_at: 1800000000,
+          },
+          { status: 201, headers },
+        );
+      }
       if (req.method === "GET" && url.pathname.startsWith("/v1/programs/")) {
         return Response.json(
           {
@@ -238,6 +264,7 @@ test("VelonClient covers inspect, diff, dual-verified revokeAndVerify, compact e
             observed_slot: 454547887,
             upgrade_authority: null,
             immutable: true,
+            unpadded_elf_hash: "sha256:0000000000000000000000000000000000000000000000000000000000008190",
             catalogued: true,
             identity: {
               raw_elf_hash: "sha256:8190",
@@ -255,6 +282,11 @@ test("VelonClient covers inspect, diff, dual-verified revokeAndVerify, compact e
               evidence_reference: "features:mainnet:100",
             },
             runtime_warnings: [],
+            attestation: {
+              status: "certified",
+              matched_registry_id: "att_1",
+              proof_provenance: null,
+            },
           },
           { headers },
         );
@@ -354,12 +386,27 @@ test("VelonClient covers inspect, diff, dual-verified revokeAndVerify, compact e
   const full = await client.getEvidence("ver_1", { includeElf: true });
   expect(full.raw_elfs_base64?.pda).toBe("AQID");
 
-  // 5. Program identity
+  // 5. Program identity & attestation registration
+  const att = await client.registerProgramAttestation({
+    programId: "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
+    label: "percolator-lean",
+    verifierKind: "lean-svm",
+    expectedUnpaddedElfHash: "sha256:" + "a".repeat(64),
+    expectedLoadedTextHash: "sha256:" + "b".repeat(64),
+    expectedLoadedRoHash: "sha256:" + "c".repeat(64),
+    expectedSbpfVersion: 3,
+    sourceRepo: "https://github.com/aeyakovenko/percolator-lean",
+    sourceCommit: "deadbeef",
+    toolchain: "lean-svm@11988d8",
+    proofTheorem: "Percolator.Safety.solvency_preserved",
+  });
+  expect(att.id).toBe("att_1");
   const prog = await client.getProgramIdentity(
     "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
   );
   expect(prog.catalogued).toBe(true);
   expect(prog.immutable).toBe(true);
+  expect(prog.attestation.status).toBe("certified");
 
   // 6. Monitor CRUD + alerts
   const created = await client.createMonitor({

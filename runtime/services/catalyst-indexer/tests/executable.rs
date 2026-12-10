@@ -278,3 +278,150 @@ fn pinned_static_loader_path_does_not_invent_relocations() {
         format!("sha256:{:x}", Sha256::digest(&elf[120..144]))
     );
 }
+
+/// Exact 2-PHDR `lean-svm` sBPF v3 `.so` emitter mirroring `LeanSVM.SBPF.ELF.emitElf`:
+/// 64B Ehdr (`e_machine = 247`, `e_flags = 3`, `e_phnum = 2`, `e_shnum = 4`),
+/// PHDR[0] `PF_R` @ `0x0` (8-byte null-guard prefix + `.rodata` padded to 8B),
+/// PHDR[1] `PF_X` @ `0x100000000` (`.text`), `.shstrtab`, and 4 `Elf64_Shdr` entries.
+fn build_lean_svm_two_phdr_v3_elf(rodata: &[u8], text: &[u8]) -> (Vec<u8>, Vec<u8>) {
+    assert!(!rodata.is_empty());
+    assert_eq!(text.len() % 8, 0);
+
+    let align_up = |n: usize, a: usize| ((n + a - 1) / a) * a;
+    let mut rodata_padded = vec![0u8; 8];
+    rodata_padded.extend_from_slice(rodata);
+    rodata_padded.resize(align_up(rodata_padded.len(), 8), 0);
+
+    let phnum: u16 = 2;
+    let ph_end: usize = 64 + 56 * (phnum as usize); // 176
+    let rodata_off: usize = ph_end;
+    let rodata_size: usize = rodata_padded.len();
+    let text_off: usize = rodata_off + rodata_size;
+    let text_size: usize = text.len();
+
+    let mut shstrtab = vec![0u8];
+    let rodata_name_off = shstrtab.len() as u32;
+    shstrtab.extend_from_slice(b".rodata\0");
+    let text_name_off = shstrtab.len() as u32;
+    shstrtab.extend_from_slice(b".text\0");
+    let shstrtab_name_off = shstrtab.len() as u32;
+    shstrtab.extend_from_slice(b".shstrtab\0");
+
+    let shstrtab_off = align_up(text_off + text_size, 8);
+    let shoff = align_up(shstrtab_off + shstrtab.len(), 8);
+    let shnum: u16 = 4;
+    let shstrndx: u16 = 3;
+
+    let mut out = Vec::with_capacity(shoff + (shnum as usize) * 64);
+    // Elf64_Ehdr (64B)
+    out.extend_from_slice(b"\x7fELF\x02\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00");
+    out.extend_from_slice(&3_u16.to_le_bytes()); // e_type = ET_DYN
+    out.extend_from_slice(&247_u16.to_le_bytes()); // e_machine = EM_BPF
+    out.extend_from_slice(&1_u32.to_le_bytes()); // e_version
+    out.extend_from_slice(&0x100000000_u64.to_le_bytes()); // e_entry
+    out.extend_from_slice(&64_u64.to_le_bytes()); // e_phoff
+    out.extend_from_slice(&(shoff as u64).to_le_bytes()); // e_shoff
+    out.extend_from_slice(&3_u32.to_le_bytes()); // e_flags = SBPFVersion::V3
+    out.extend_from_slice(&64_u16.to_le_bytes()); // e_ehsize
+    out.extend_from_slice(&56_u16.to_le_bytes()); // e_phentsize
+    out.extend_from_slice(&phnum.to_le_bytes()); // e_phnum = 2
+    out.extend_from_slice(&64_u16.to_le_bytes()); // e_shentsize
+    out.extend_from_slice(&shnum.to_le_bytes()); // e_shnum = 4
+    out.extend_from_slice(&shstrndx.to_le_bytes()); // e_shstrndx = 3
+
+    let push_phdr = |buf: &mut Vec<u8>, p_flags: u32, off: usize, vaddr: u64, sz: usize| {
+        buf.extend_from_slice(&1_u32.to_le_bytes()); // PT_LOAD
+        buf.extend_from_slice(&p_flags.to_le_bytes());
+        buf.extend_from_slice(&(off as u64).to_le_bytes());
+        buf.extend_from_slice(&vaddr.to_le_bytes());
+        buf.extend_from_slice(&vaddr.to_le_bytes());
+        buf.extend_from_slice(&(sz as u64).to_le_bytes());
+        buf.extend_from_slice(&(sz as u64).to_le_bytes());
+        buf.extend_from_slice(&8_u64.to_le_bytes());
+    };
+    push_phdr(&mut out, 4, rodata_off, 0x0, rodata_size); // PF_R @ MM_RODATA_START
+    push_phdr(&mut out, 1, text_off, 0x100000000, text_size); // PF_X @ MM_BYTECODE_START
+
+    out.extend_from_slice(&rodata_padded);
+    out.extend_from_slice(text);
+    out.resize(shstrtab_off, 0);
+    out.extend_from_slice(&shstrtab);
+    out.resize(shoff, 0);
+
+    let push_shdr = |buf: &mut Vec<u8>,
+                     name: u32,
+                     sh_type: u32,
+                     flags: u64,
+                     addr: u64,
+                     off: usize,
+                     sz: usize,
+                     align: u64| {
+        buf.extend_from_slice(&name.to_le_bytes());
+        buf.extend_from_slice(&sh_type.to_le_bytes());
+        buf.extend_from_slice(&flags.to_le_bytes());
+        buf.extend_from_slice(&addr.to_le_bytes());
+        buf.extend_from_slice(&(off as u64).to_le_bytes());
+        buf.extend_from_slice(&(sz as u64).to_le_bytes());
+        buf.extend_from_slice(&0_u32.to_le_bytes());
+        buf.extend_from_slice(&0_u32.to_le_bytes());
+        buf.extend_from_slice(&align.to_le_bytes());
+        buf.extend_from_slice(&0_u64.to_le_bytes());
+    };
+    push_shdr(&mut out, 0, 0, 0, 0, 0, 0, 0); // NULL
+    push_shdr(&mut out, rodata_name_off, 1, 2, 0x0, rodata_off, rodata_size, 8); // .rodata
+    push_shdr(&mut out, text_name_off, 1, 6, 0x100000000, text_off, text_size, 8); // .text
+    push_shdr(
+        &mut out,
+        shstrtab_name_off,
+        3,
+        0,
+        0,
+        shstrtab_off,
+        shstrtab.len(),
+        1,
+    ); // .shstrtab
+    (out, rodata_padded)
+}
+
+#[test]
+fn lean_svm_two_phdr_sbpf_v3_elf_with_programdata_padding_verifies_and_matches_unpadded_hash() {
+    let text: [u8; 24] = [
+        0xb7, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // mov64 r0, 0
+        0xb7, 0x01, 0x00, 0x00, 0x2a, 0x00, 0x00, 0x00, // mov64 r1, 42
+        0x95, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // exit
+    ];
+    let (unpadded_elf, rodata_padded) =
+        build_lean_svm_two_phdr_v3_elf(b"velon-lean-svm-certified-rodata", &text);
+
+    // Simulate Loader-v3 ProgramData allocation slack (512 trailing zero bytes).
+    let mut padded_elf = unpadded_elf.clone();
+    padded_elf.resize(unpadded_elf.len() + 512, 0);
+
+    let unpadded_id = rpc::executable_identity(&unpadded_elf, &runtime()).unwrap();
+    let padded_id = rpc::executable_identity(&padded_elf, &runtime()).unwrap();
+
+    assert_eq!(padded_id.sbpf_version, 3);
+    assert!(padded_id.relocations.is_empty());
+    assert_eq!(
+        padded_id.loaded_text_hash,
+        format!("sha256:{:x}", Sha256::digest(&text))
+    );
+    assert_eq!(
+        padded_id.loaded_ro_hash,
+        format!("sha256:{:x}", Sha256::digest(&rodata_padded))
+    );
+    // Padding changes raw_elf_hash, leaves loaded image identical, and unpadded_elf_hash matches.
+    assert_ne!(padded_id.raw_elf_hash, unpadded_id.raw_elf_hash);
+    assert_eq!(
+        padded_id.effective_executable_hash,
+        unpadded_id.effective_executable_hash
+    );
+    assert_eq!(
+        cataloger::executable::unpadded_elf_hash(&padded_elf),
+        cataloger::executable::unpadded_elf_hash(&unpadded_elf)
+    );
+    assert_eq!(
+        cataloger::executable::unpadded_elf_hash(&elf()),
+        "sha256:e705f5a309f84f849b402f20de4bea5f2cc1d1d4f691ba7caabcb07c8b46af51"
+    );
+}

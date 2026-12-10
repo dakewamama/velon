@@ -117,10 +117,14 @@ pub struct Capture {
     pub observed_slot: u64,
     pub programdata_address: Pubkey,
     pub deployment_slot: u64,
+    pub upgrade_authority: Option<Pubkey>,
+    pub immutable: bool,
     pub version: String,
+    pub unpadded_elf_hash: String,
     pub features: crate::features::Features,
     pub identity: cataloger::executable::ExecutableIdentity,
     pub runtime: cataloger::executable::RuntimeEvidence,
+    pub runtime_warnings: Vec<String>,
 }
 
 /// Fingerprint a loader-v3 program's finalized code under the cluster's activated features.
@@ -130,23 +134,41 @@ pub async fn capture(client: &RpcClient, program: Pubkey) -> Result<Capture, Err
     let response = client
         .get_multiple_accounts_with_commitment(&keys, CommitmentConfig::finalized())
         .await?;
-    let [Some(_), Some(data), Some(clock_account)] = response.value.as_slice() else {
+    let [Some(program_account), Some(data), Some(clock_account)] = response.value.as_slice() else {
         return Err(Error::NotFound);
     };
+    if program_account.owner != bpf_loader_upgradeable::id() || !program_account.executable {
+        return Err(Error::InvalidObservation(
+            "program is not owned by BPF Loader v3",
+        ));
+    }
     let clock = clock(
         &[(sysvar::clock::id(), clock_account.clone())],
         response.context.slot,
     )
     .map_err(|_| Error::InvalidObservation("invalid bank clock"))?;
     let offset = UpgradeableLoaderState::size_of_programdata_metadata();
-    let Ok(UpgradeableLoaderState::ProgramData { slot, .. }) =
-        bincode::deserialize(data.data.get(..offset).unwrap_or_default())
+    let Ok(UpgradeableLoaderState::ProgramData {
+        slot,
+        upgrade_authority_address,
+    }) = bincode::deserialize(data.data.get(..offset).unwrap_or_default())
     else {
         return Err(AdapterError::InvalidState("loader programdata state".into()).into());
     };
     let features = crate::features::observe(client, clock.slot).await?;
-    let identity = executable_identity(&data.data[offset..], &features.runtime(clock.slot)?)
-        .map_err(|_| AdapterError::UnsupportedVersion)?;
+    let (svm_features, runtime_warnings) = match features.runtime(clock.slot) {
+        Ok(f) => (f, Vec::new()),
+        Err(Error::InvalidObservation("feature unknown to the pinned runtime")) => {
+            features.runtime_lenient(clock.slot)?
+        }
+        Err(other) => return Err(other),
+    };
+    let elf = data
+        .data
+        .get(offset..)
+        .ok_or_else(|| AdapterError::InvalidState("truncated loader programdata".into()))?;
+    let identity =
+        executable_identity(elf, &svm_features).map_err(|_| AdapterError::UnsupportedVersion)?;
     let cluster = client.get_genesis_hash().await?.to_string();
     let runtime = cataloger::executable::RuntimeEvidence {
         revision: cataloger::executable::AGAVE_REVISION.into(),
@@ -162,10 +184,14 @@ pub async fn capture(client: &RpcClient, program: Pubkey) -> Result<Capture, Err
         observed_slot: clock.slot,
         programdata_address,
         deployment_slot: slot,
-        version: format!("sha256:{:x}", Sha256::digest(&data.data[offset..])),
+        upgrade_authority: upgrade_authority_address,
+        immutable: upgrade_authority_address.is_none(),
+        version: format!("sha256:{:x}", Sha256::digest(elf)),
+        unpadded_elf_hash: cataloger::executable::unpadded_elf_hash(elf),
         features,
         identity,
         runtime,
+        runtime_warnings,
     })
 }
 

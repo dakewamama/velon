@@ -268,9 +268,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     feature_cache,
                     v1_state.catalog.clone(),
                 );
-                if std::env::var("LIVE_CATALOG").is_err() {
-                    let _ = catalog_manager.refresh_catalog().await;
-                }
+                let _ = catalog_manager.load_certified_programs().await;
+                let v1_state = v1_state.with_catalog_manager(catalog_manager.clone());
                 let http = reqwest::Client::new();
                 let alert_state = v1_state.clone();
                 background_tasks.push(catalog_manager.spawn_poller(

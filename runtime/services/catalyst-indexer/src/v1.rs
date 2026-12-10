@@ -3,7 +3,7 @@
 use crate::{
     Error, Journal, Record,
     auth::{AuthState, TenantContext, generate_random_hex, require_v1_auth},
-    catalog_manager::ProgramUpgradeEvent,
+    catalog_manager::{CatalogManager, ProgramUpgradeEvent},
     diff_records, diff_wallet_records,
     features::FeatureCache,
     rpc::{
@@ -43,6 +43,7 @@ pub struct V1State {
     pub client: Arc<RpcClient>,
     pub feature_cache: FeatureCache,
     pub catalog: Arc<RwLock<Catalog>>,
+    pub catalog_manager: Option<CatalogManager>,
 }
 
 impl V1State {
@@ -57,7 +58,13 @@ impl V1State {
             client,
             feature_cache,
             catalog: Arc::new(RwLock::new(catalog)),
+            catalog_manager: None,
         }
+    }
+
+    pub fn with_catalog_manager(mut self, catalog_manager: CatalogManager) -> Self {
+        self.catalog_manager = Some(catalog_manager);
+        self
     }
 
     pub fn current_catalog(&self) -> Catalog {
@@ -137,7 +144,13 @@ async fn inspect_wallet(
             .map(ToOwned::to_owned)
             .collect();
     }
-    let catalog = state.current_catalog();
+    let mut catalog = state.current_catalog();
+    if catalog.is_empty()
+        && let Some(manager) = &state.catalog_manager
+    {
+        let _ = manager.refresh_catalog().await;
+        catalog = state.current_catalog();
+    }
     let inspection = observe_wallet_in_process(
         &state.client,
         &state.journal,
@@ -521,6 +534,29 @@ async fn get_revoke_evidence(
     }))
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProofProvenance {
+    pub label: String,
+    pub verifier_kind: String,
+    pub source_repo: String,
+    pub source_commit: String,
+    pub toolchain: String,
+    pub proof_theorem: Option<String>,
+    pub proof_axioms: Vec<String>,
+    pub equiv_commit: Option<String>,
+    pub artifact_url: Option<String>,
+    pub registered_by_tenant: String,
+    pub created_at: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProgramAttestation {
+    /// `"certified"`, `"mismatch"`, or `"uncatalogued"`
+    pub status: String,
+    pub matched_registry_id: Option<String>,
+    pub proof_provenance: Option<ProofProvenance>,
+}
+
 #[derive(Serialize, Deserialize)]
 pub struct ProgramIdentityResponse {
     pub cluster: String,
@@ -530,10 +566,273 @@ pub struct ProgramIdentityResponse {
     pub observed_slot: u64,
     pub upgrade_authority: Option<String>,
     pub immutable: bool,
+    pub unpadded_elf_hash: String,
     pub catalogued: bool,
     pub identity: cataloger::executable::ExecutableIdentity,
     pub runtime: cataloger::executable::RuntimeEvidence,
     pub runtime_warnings: Vec<String>,
+    pub attestation: ProgramAttestation,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RegisterAttestationRequest {
+    #[serde(default)]
+    pub cluster: Option<String>,
+    pub program_id: String,
+    pub label: String,
+    pub verifier_kind: String,
+    pub expected_unpadded_elf_hash: String,
+    pub expected_loaded_text_hash: String,
+    pub expected_loaded_ro_hash: String,
+    pub expected_sbpf_version: u32,
+    pub source_repo: String,
+    pub source_commit: String,
+    pub toolchain: String,
+    #[serde(default)]
+    pub proof_theorem: Option<String>,
+    #[serde(default)]
+    pub proof_axioms: Vec<String>,
+    #[serde(default)]
+    pub equiv_commit: Option<String>,
+    #[serde(default)]
+    pub artifact_url: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegisteredAttestationView {
+    pub id: String,
+    pub cluster: String,
+    pub program_id: String,
+    pub label: String,
+    pub verifier_kind: String,
+    pub expected_unpadded_elf_hash: String,
+    pub expected_loaded_text_hash: String,
+    pub expected_loaded_ro_hash: String,
+    pub expected_sbpf_version: u32,
+    pub source_repo: String,
+    pub source_commit: String,
+    pub toolchain: String,
+    pub proof_theorem: Option<String>,
+    pub proof_axioms: Vec<String>,
+    pub equiv_commit: Option<String>,
+    pub artifact_url: Option<String>,
+    pub registered_by_tenant: String,
+    pub created_at: i64,
+}
+
+#[derive(sqlx::FromRow)]
+struct CertifiedProgramRow {
+    id: String,
+    label: String,
+    verifier_kind: String,
+    expected_unpadded_elf_hash: String,
+    expected_loaded_text_hash: String,
+    expected_loaded_ro_hash: String,
+    expected_sbpf_version: i64,
+    source_repo: String,
+    source_commit: String,
+    toolchain: String,
+    proof_theorem: Option<String>,
+    proof_axioms_json: Option<String>,
+    equiv_commit: Option<String>,
+    artifact_url: Option<String>,
+    registered_by_tenant: String,
+    created_at: i64,
+}
+
+impl CertifiedProgramRow {
+    fn to_provenance(&self) -> ProofProvenance {
+        let proof_axioms = self
+            .proof_axioms_json
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<Vec<String>>(raw).ok())
+            .unwrap_or_default();
+        ProofProvenance {
+            label: self.label.clone(),
+            verifier_kind: self.verifier_kind.clone(),
+            source_repo: self.source_repo.clone(),
+            source_commit: self.source_commit.clone(),
+            toolchain: self.toolchain.clone(),
+            proof_theorem: self.proof_theorem.clone(),
+            proof_axioms,
+            equiv_commit: self.equiv_commit.clone(),
+            artifact_url: self.artifact_url.clone(),
+            registered_by_tenant: self.registered_by_tenant.clone(),
+            created_at: self.created_at,
+        }
+    }
+}
+
+fn validate_sha256_prefixed(
+    value: &str,
+    field: &str,
+) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
+    let valid = value
+        .strip_prefix("sha256:")
+        .is_some_and(|hex| hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()));
+    if !valid {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": format!("{field} must be sha256:<64 hex chars>") })),
+        ));
+    }
+    Ok(())
+}
+
+async fn resolve_program_attestation(
+    journal: &Journal,
+    cluster: &str,
+    program_id: &str,
+    unpadded_elf_hash: &str,
+    identity: &cataloger::executable::ExecutableIdentity,
+) -> Result<ProgramAttestation, Error> {
+    let rows: Vec<CertifiedProgramRow> = sqlx::query_as(
+        "SELECT id, label, verifier_kind, expected_unpadded_elf_hash, expected_loaded_text_hash,
+                expected_loaded_ro_hash, expected_sbpf_version, source_repo, source_commit,
+                toolchain, proof_theorem, proof_axioms_json, equiv_commit, artifact_url,
+                registered_by_tenant, created_at
+         FROM certified_programs
+         WHERE cluster = ? AND program_id = ?
+         ORDER BY created_at DESC, id DESC",
+    )
+    .bind(cluster)
+    .bind(program_id)
+    .fetch_all(journal.pool())
+    .await?;
+
+    if rows.is_empty() {
+        return Ok(ProgramAttestation {
+            status: "uncatalogued".into(),
+            matched_registry_id: None,
+            proof_provenance: None,
+        });
+    }
+
+    if let Some(matched) = rows.iter().find(|row| {
+        row.expected_unpadded_elf_hash == unpadded_elf_hash
+            && row.expected_loaded_text_hash == identity.loaded_text_hash
+            && row.expected_loaded_ro_hash == identity.loaded_ro_hash
+            && u32::try_from(row.expected_sbpf_version).ok() == Some(identity.sbpf_version)
+    }) {
+        return Ok(ProgramAttestation {
+            status: "certified".into(),
+            matched_registry_id: Some(matched.id.clone()),
+            proof_provenance: Some(matched.to_provenance()),
+        });
+    }
+
+    Ok(ProgramAttestation {
+        status: "mismatch".into(),
+        matched_registry_id: None,
+        proof_provenance: Some(rows[0].to_provenance()),
+    })
+}
+
+async fn register_program_attestation(
+    State(state): State<V1State>,
+    ext: Extensions,
+    Json(req): Json<RegisterAttestationRequest>,
+) -> Result<(StatusCode, Json<RegisteredAttestationView>), (StatusCode, Json<serde_json::Value>)> {
+    let program_id = parse_pubkey(&req.program_id, "program")?;
+    for (field, value) in [
+        ("label", req.label.trim()),
+        ("verifier_kind", req.verifier_kind.trim()),
+        ("source_repo", req.source_repo.trim()),
+        ("source_commit", req.source_commit.trim()),
+        ("toolchain", req.toolchain.trim()),
+    ] {
+        if value.is_empty() {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": format!("{field} must not be empty") })),
+            ));
+        }
+    }
+    validate_sha256_prefixed(&req.expected_unpadded_elf_hash, "expected_unpadded_elf_hash")?;
+    validate_sha256_prefixed(&req.expected_loaded_text_hash, "expected_loaded_text_hash")?;
+    validate_sha256_prefixed(&req.expected_loaded_ro_hash, "expected_loaded_ro_hash")?;
+    if !matches!(req.expected_sbpf_version, 0 | 3) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "expected_sbpf_version must be 0 or 3" })),
+        ));
+    }
+    let cluster = match req.cluster {
+        Some(c) if !c.trim().is_empty() => c,
+        _ => state
+            .client
+            .get_genesis_hash()
+            .await
+            .map_err(|e| api_error(e.into()))?
+            .to_string(),
+    };
+    let id = format!("att_{}", generate_random_hex(12).map_err(api_error)?);
+    let tenant_id = tenant_id_from_ext(&ext);
+    let created_at = unix_now();
+    let proof_axioms_json = if req.proof_axioms.is_empty() {
+        None
+    } else {
+        Some(serde_json::to_string(&req.proof_axioms).map_err(|e| api_error(Error::Json(e)))?)
+    };
+
+    sqlx::query(
+        "INSERT INTO certified_programs
+         (id, cluster, program_id, label, verifier_kind, expected_unpadded_elf_hash,
+          expected_loaded_text_hash, expected_loaded_ro_hash, expected_sbpf_version,
+          source_repo, source_commit, toolchain, proof_theorem, proof_axioms_json,
+          equiv_commit, artifact_url, registered_by_tenant, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(&id)
+    .bind(&cluster)
+    .bind(program_id.to_string())
+    .bind(&req.label)
+    .bind(&req.verifier_kind)
+    .bind(&req.expected_unpadded_elf_hash)
+    .bind(&req.expected_loaded_text_hash)
+    .bind(&req.expected_loaded_ro_hash)
+    .bind(i64::from(req.expected_sbpf_version))
+    .bind(&req.source_repo)
+    .bind(&req.source_commit)
+    .bind(&req.toolchain)
+    .bind(&req.proof_theorem)
+    .bind(&proof_axioms_json)
+    .bind(&req.equiv_commit)
+    .bind(&req.artifact_url)
+    .bind(&tenant_id)
+    .bind(created_at)
+    .execute(state.journal.pool())
+    .await
+    .map_err(|e| api_error(e.into()))?;
+
+    if let Some(manager) = &state.catalog_manager {
+        manager.watch_program(program_id);
+    }
+
+    Ok((
+        StatusCode::CREATED,
+        Json(RegisteredAttestationView {
+            id,
+            cluster,
+            program_id: program_id.to_string(),
+            label: req.label,
+            verifier_kind: req.verifier_kind,
+            expected_unpadded_elf_hash: req.expected_unpadded_elf_hash,
+            expected_loaded_text_hash: req.expected_loaded_text_hash,
+            expected_loaded_ro_hash: req.expected_loaded_ro_hash,
+            expected_sbpf_version: req.expected_sbpf_version,
+            source_repo: req.source_repo,
+            source_commit: req.source_commit,
+            toolchain: req.toolchain,
+            proof_theorem: req.proof_theorem,
+            proof_axioms: req.proof_axioms,
+            equiv_commit: req.equiv_commit,
+            artifact_url: req.artifact_url,
+            registered_by_tenant: tenant_id,
+            created_at,
+        }),
+    ))
 }
 
 async fn get_program_identity(
@@ -601,6 +900,7 @@ async fn get_program_identity(
         Err(other) => return Err(api_error(other)),
     };
     let elf = &data_acc.data[offset..];
+    let unpadded_elf_hash = cataloger::executable::unpadded_elf_hash(elf);
     let identity = rpc::executable_identity(elf, &svm_features)
         .map_err(|_| api_error(Error::Adapter(catalyst_sdk::Error::UnsupportedVersion)))?;
     let active_json = serde_json::to_vec(&features.active).map_err(|e| api_error(Error::Json(e)))?;
@@ -622,6 +922,15 @@ async fn get_program_identity(
                 .verify_execution(programdata_address, clock.slot, &identity)
                 .is_ok()
         });
+    let attestation = resolve_program_attestation(
+        &state.journal,
+        &cluster,
+        &program_id.to_string(),
+        &unpadded_elf_hash,
+        &identity,
+    )
+    .await
+    .map_err(api_error)?;
     Ok(Json(ProgramIdentityResponse {
         cluster,
         program_id: program_id.to_string(),
@@ -630,10 +939,12 @@ async fn get_program_identity(
         observed_slot: clock.slot,
         upgrade_authority: upgrade_authority_address.map(|k| k.to_string()),
         immutable: upgrade_authority_address.is_none(),
+        unpadded_elf_hash,
         catalogued,
         identity,
         runtime,
         runtime_warnings,
+        attestation,
     }))
 }
 
@@ -1069,7 +1380,13 @@ pub async fn poll_monitor_once(
         .address
         .parse()
         .map_err(|_| Error::InvalidObservation("invalid monitor address"))?;
-    let catalog = state.current_catalog();
+    let mut catalog = state.current_catalog();
+    if catalog.is_empty()
+        && let Some(manager) = &state.catalog_manager
+    {
+        let _ = manager.refresh_catalog().await;
+        catalog = state.current_catalog();
+    }
     let inspection = observe_wallet_in_process(
         &state.client,
         &state.journal,
@@ -1243,6 +1560,7 @@ pub fn router(state: V1State) -> Router {
         .route("/v1/actions/revoke/revalidate", post(revalidate_revoke))
         .route("/v1/actions/revoke/verify", post(verify_revoke))
         .route("/v1/evidence/revoke/:verification_id", get(get_revoke_evidence))
+        .route("/v1/programs/attestations", post(register_program_attestation))
         .route("/v1/programs/:program_id/identity", get(get_program_identity))
         .route("/v1/monitors", post(create_monitor).get(list_monitors))
         .route("/v1/monitors/:id", delete(delete_monitor))
