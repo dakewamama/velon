@@ -79,13 +79,15 @@ const mainnet = process.env.LIVE_NETWORK === "mainnet";
 if (mainnet && !process.env.RPC_URL) throw new Error("Mainnet mode requires RPC_URL.");
 const runtimePort = Number(process.env.RUNTIME_PORT ?? 8890);
 const runtimeUrl = `http://127.0.0.1:${runtimePort}`;
-const internalApiKey = process.env.VELON_INTERNAL_API_KEY;
+const internalApiKey =
+  process.env.VELON_INTERNAL_API_KEY || `vl_internal_${crypto.randomUUID().replaceAll("-", "")}`;
 const v1Headers = (): Record<string, string> => ({
   "Content-Type": "application/json",
-  ...(internalApiKey ? { Authorization: `Bearer ${internalApiKey}` } : {}),
+  Authorization: `Bearer ${internalApiKey}`,
 });
 const env: Record<string, string | undefined> = {
   ...process.env,
+  VELON_INTERNAL_API_KEY: internalApiKey,
   DATABASE_URL: process.env.DATABASE_URL ?? `sqlite://${dataDir}/observations-${CATALOGER_REVISION}.db`,
 };
 const fixtures = `${cataloger}/services/catalyst-indexer/tests/fixtures`;

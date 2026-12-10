@@ -26,6 +26,8 @@ use std::{
     time::Duration,
 };
 
+pub mod auth;
+pub mod catalog_manager;
 pub mod constants;
 pub mod decoder;
 pub mod events;

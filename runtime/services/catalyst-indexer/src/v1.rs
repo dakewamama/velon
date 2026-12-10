@@ -1,7 +1,10 @@
 //! `/v1` B2B HTTP API routes mounted in-process inside `authorization-api serve`.
 
 use crate::{
-    Error, Journal, Record, diff_records, diff_wallet_records,
+    Error, Journal, Record,
+    auth::{AuthState, TenantContext, generate_random_hex, require_v1_auth},
+    catalog_manager::ProgramUpgradeEvent,
+    diff_records, diff_wallet_records,
     features::FeatureCache,
     rpc::{
         self, Kind, Scope, WalletInspection, observe_catalogued_cached, observe_wallet_in_process,
@@ -13,11 +16,12 @@ use arm::{Authorization, AuthorizationChange};
 use axum::{
     Json, Router,
     extract::{DefaultBodyLimit, Path, Query, State},
-    http::StatusCode,
-    routing::{get, post},
+    http::{Extensions, StatusCode},
+    routing::{delete, get, post},
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use cataloger::{Catalog, ProgramVersion};
+use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use solana_commitment_config::CommitmentConfig;
@@ -25,7 +29,11 @@ use solana_loader_v3_interface::{get_program_data_address, state::UpgradeableLoa
 use solana_pubkey::Pubkey;
 use solana_rpc_client::nonblocking::rpc_client::RpcClient;
 use solana_sdk_ids::{bpf_loader_upgradeable, sysvar};
-use std::sync::{Arc, RwLock};
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, RwLock},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
 
 pub const V1_BODY_LIMIT: usize = 262_144;
 
@@ -629,6 +637,603 @@ async fn get_program_identity(
     }))
 }
 
+type HmacSha256 = Hmac<Sha256>;
+
+fn unix_now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// Compute `X-Velon-Signature: sha256=<hex>` over the exact webhook payload bytes.
+pub fn sign_webhook_payload(secret: &str, body: &[u8]) -> String {
+    let mut mac = HmacSha256::new_from_slice(secret.as_bytes()).expect("HMAC accepts any key size");
+    mac.update(body);
+    let result = mac.finalize().into_bytes();
+    format!("sha256={}", hex::encode(result))
+}
+
+fn tenant_id_from_ext(ext: &Extensions) -> String {
+    ext.get::<TenantContext>()
+        .map(|ctx| ctx.tenant_id.clone())
+        .unwrap_or_else(|| "default".into())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateMonitorRequest {
+    pub address: String,
+    #[serde(default)]
+    pub cluster: Option<String>,
+    #[serde(default)]
+    pub protocols: Vec<String>,
+    pub webhook_url: String,
+    #[serde(default)]
+    pub webhook_secret: Option<String>,
+    #[serde(default = "default_poll_interval")]
+    pub poll_interval_s: u64,
+}
+
+fn default_poll_interval() -> u64 {
+    60
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MonitorView {
+    pub id: String,
+    pub tenant_id: String,
+    pub cluster: String,
+    pub address: String,
+    pub protocols: Vec<String>,
+    pub webhook_url: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub webhook_secret: Option<String>,
+    pub poll_interval_s: u64,
+    pub last_snapshot_id: Option<String>,
+    pub last_slot: Option<u64>,
+    pub active: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct MonitorRow {
+    pub id: String,
+    pub tenant_id: String,
+    pub cluster: String,
+    pub address: String,
+    pub protocols: Vec<String>,
+    pub webhook_url: String,
+    pub webhook_secret: String,
+    pub poll_interval_s: u64,
+    pub last_snapshot_id: Option<String>,
+    pub last_slot: Option<u64>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MonitorAlertView {
+    pub id: String,
+    pub monitor_id: String,
+    pub kind: String,
+    pub before_snapshot_id: Option<String>,
+    pub after_snapshot_id: Option<String>,
+    pub payload: serde_json::Value,
+    pub created_at: i64,
+    pub delivered_at: Option<i64>,
+    pub attempts: i64,
+}
+
+async fn create_monitor(
+    State(state): State<V1State>,
+    ext: Extensions,
+    Json(req): Json<CreateMonitorRequest>,
+) -> Result<(StatusCode, Json<MonitorView>), (StatusCode, Json<serde_json::Value>)> {
+    let tenant_id = tenant_id_from_ext(&ext);
+    let address = parse_pubkey(&req.address, "monitor")?.to_string();
+    if !req.webhook_url.starts_with("https://") && !req.webhook_url.starts_with("http://") {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "webhook_url must start with http:// or https://" })),
+        ));
+    }
+    if req.poll_interval_s == 0 || req.poll_interval_s > 86_400 {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "poll_interval_s must be between 1 and 86400" })),
+        ));
+    }
+    let cluster = match req.cluster {
+        Some(c) if !c.trim().is_empty() => c.trim().to_owned(),
+        _ => state
+            .client
+            .get_genesis_hash()
+            .await
+            .map_err(|e| api_error(e.into()))?
+            .to_string(),
+    };
+    let protocols = if req.protocols.is_empty() {
+        vec![
+            "spl-token".into(),
+            "token-2022".into(),
+            "subscriptions".into(),
+            "squads-v4".into(),
+        ]
+    } else {
+        req.protocols
+    };
+    let protocols_json = serde_json::to_string(&protocols).map_err(|e| api_error(Error::Json(e)))?;
+    let id = format!("mon_{}", generate_random_hex(12).map_err(api_error)?);
+    let webhook_secret = match req.webhook_secret {
+        Some(s) if !s.is_empty() => s,
+        _ => format!("whsec_{}", generate_random_hex(24).map_err(api_error)?),
+    };
+
+    sqlx::query(
+        "INSERT INTO monitors (id, tenant_id, cluster, address, protocols_json, webhook_url, webhook_secret, poll_interval_s, last_snapshot_id, last_slot, active)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, 1)",
+    )
+    .bind(&id)
+    .bind(&tenant_id)
+    .bind(&cluster)
+    .bind(&address)
+    .bind(&protocols_json)
+    .bind(&req.webhook_url)
+    .bind(&webhook_secret)
+    .bind(i64::try_from(req.poll_interval_s).unwrap_or(60))
+    .execute(state.journal.pool())
+    .await
+    .map_err(|e| api_error(Error::Database(e)))?;
+
+    Ok((
+        StatusCode::CREATED,
+        Json(MonitorView {
+            id,
+            tenant_id,
+            cluster,
+            address,
+            protocols,
+            webhook_url: req.webhook_url,
+            webhook_secret: Some(webhook_secret),
+            poll_interval_s: req.poll_interval_s,
+            last_snapshot_id: None,
+            last_slot: None,
+            active: true,
+        }),
+    ))
+}
+
+async fn list_monitors(
+    State(state): State<V1State>,
+    ext: Extensions,
+) -> ApiResult<Vec<MonitorView>> {
+    let tenant_id = tenant_id_from_ext(&ext);
+    let rows: Vec<(
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+        i64,
+        Option<String>,
+        Option<i64>,
+        i64,
+    )> = sqlx::query_as(
+        "SELECT id, tenant_id, cluster, address, protocols_json, webhook_url, poll_interval_s, last_snapshot_id, last_slot, active
+         FROM monitors WHERE tenant_id = ? AND active = 1 ORDER BY id ASC",
+    )
+    .bind(&tenant_id)
+    .fetch_all(state.journal.pool())
+    .await
+    .map_err(|e| api_error(Error::Database(e)))?;
+
+    let mut out = Vec::with_capacity(rows.len());
+    for (id, tid, cluster, address, prot_json, webhook_url, interval, last_snap, last_slot, active) in
+        rows
+    {
+        let protocols: Vec<String> = serde_json::from_str(&prot_json).unwrap_or_default();
+        out.push(MonitorView {
+            id,
+            tenant_id: tid,
+            cluster,
+            address,
+            protocols,
+            webhook_url,
+            webhook_secret: None,
+            poll_interval_s: u64::try_from(interval).unwrap_or(60),
+            last_snapshot_id: last_snap,
+            last_slot: last_slot.and_then(|s| u64::try_from(s).ok()),
+            active: active != 0,
+        });
+    }
+    Ok(Json(out))
+}
+
+async fn delete_monitor(
+    State(state): State<V1State>,
+    ext: Extensions,
+    Path(id): Path<String>,
+) -> Result<StatusCode, (StatusCode, Json<serde_json::Value>)> {
+    let tenant_id = tenant_id_from_ext(&ext);
+    let affected = sqlx::query(
+        "UPDATE monitors SET active = 0 WHERE id = ? AND tenant_id = ? AND active = 1",
+    )
+    .bind(&id)
+    .bind(&tenant_id)
+    .execute(state.journal.pool())
+    .await
+    .map_err(|e| api_error(Error::Database(e)))?
+    .rows_affected();
+    if affected == 0 {
+        return Err(api_error(Error::NotFound));
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn list_monitor_alerts(
+    State(state): State<V1State>,
+    ext: Extensions,
+    Path(id): Path<String>,
+) -> ApiResult<Vec<MonitorAlertView>> {
+    let tenant_id = tenant_id_from_ext(&ext);
+    let owned: Option<String> =
+        sqlx::query_scalar("SELECT id FROM monitors WHERE id = ? AND tenant_id = ?")
+            .bind(&id)
+            .bind(&tenant_id)
+            .fetch_optional(state.journal.pool())
+            .await
+            .map_err(|e| api_error(Error::Database(e)))?;
+    if owned.is_none() {
+        return Err(api_error(Error::NotFound));
+    }
+    let rows: Vec<(
+        String,
+        String,
+        String,
+        Option<String>,
+        Option<String>,
+        String,
+        i64,
+        Option<i64>,
+        i64,
+    )> = sqlx::query_as(
+        "SELECT id, monitor_id, kind, before_snapshot_id, after_snapshot_id, payload_json, created_at, delivered_at, attempts
+         FROM monitor_alerts WHERE monitor_id = ? ORDER BY created_at DESC, id DESC LIMIT 100",
+    )
+    .bind(&id)
+    .fetch_all(state.journal.pool())
+    .await
+    .map_err(|e| api_error(Error::Database(e)))?;
+
+    let mut out = Vec::with_capacity(rows.len());
+    for (aid, mid, kind, before_id, after_id, payload_json, created_at, delivered_at, attempts) in
+        rows
+    {
+        let payload: serde_json::Value =
+            serde_json::from_str(&payload_json).unwrap_or(serde_json::Value::Null);
+        out.push(MonitorAlertView {
+            id: aid,
+            monitor_id: mid,
+            kind,
+            before_snapshot_id: before_id,
+            after_snapshot_id: after_id,
+            payload,
+            created_at,
+            delivered_at,
+            attempts,
+        });
+    }
+    Ok(Json(out))
+}
+
+async fn load_active_monitors(journal: &Journal) -> Result<Vec<MonitorRow>, Error> {
+    let rows: Vec<(
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+        i64,
+        Option<String>,
+        Option<i64>,
+    )> = sqlx::query_as(
+        "SELECT id, tenant_id, cluster, address, protocols_json, webhook_url, webhook_secret, poll_interval_s, last_snapshot_id, last_slot
+         FROM monitors WHERE active = 1 ORDER BY id ASC",
+    )
+    .fetch_all(journal.pool())
+    .await?;
+    let mut out = Vec::with_capacity(rows.len());
+    for (id, tenant_id, cluster, address, prot_json, webhook_url, webhook_secret, interval, last_snap, last_slot) in rows {
+        let protocols: Vec<String> = serde_json::from_str(&prot_json).unwrap_or_default();
+        out.push(MonitorRow {
+            id,
+            tenant_id,
+            cluster,
+            address,
+            protocols,
+            webhook_url,
+            webhook_secret,
+            poll_interval_s: u64::try_from(interval).unwrap_or(60).max(1),
+            last_snapshot_id: last_snap,
+            last_slot: last_slot.and_then(|s| u64::try_from(s).ok()),
+        });
+    }
+    Ok(out)
+}
+
+/// Persist an alert in `monitor_alerts` and deliver it to `webhook_url` with HMAC-SHA256
+/// `X-Velon-Signature` headers and exponential backoff retries.
+pub async fn enqueue_and_deliver_alert(
+    journal: &Journal,
+    http: &reqwest::Client,
+    monitor: &MonitorRow,
+    kind: &str,
+    before_snapshot_id: Option<&str>,
+    after_snapshot_id: Option<&str>,
+    payload: serde_json::Value,
+) -> Result<MonitorAlertView, Error> {
+    let alert_id = format!("alt_{}", generate_random_hex(12)?);
+    let created_at = unix_now();
+    let body_json = serde_json::to_string(&serde_json::json!({
+        "alert_id": &alert_id,
+        "monitor_id": &monitor.id,
+        "tenant_id": &monitor.tenant_id,
+        "kind": kind,
+        "address": &monitor.address,
+        "cluster": &monitor.cluster,
+        "before_snapshot_id": before_snapshot_id,
+        "after_snapshot_id": after_snapshot_id,
+        "created_at": created_at,
+        "data": payload,
+    }))?;
+
+    sqlx::query(
+        "INSERT INTO monitor_alerts (id, monitor_id, kind, before_snapshot_id, after_snapshot_id, payload_json, created_at, delivered_at, attempts)
+         VALUES (?, ?, ?, ?, ?, ?, ?, NULL, 0)",
+    )
+    .bind(&alert_id)
+    .bind(&monitor.id)
+    .bind(kind)
+    .bind(before_snapshot_id)
+    .bind(after_snapshot_id)
+    .bind(&body_json)
+    .bind(created_at)
+    .execute(journal.pool())
+    .await?;
+
+    let signature = sign_webhook_payload(&monitor.webhook_secret, body_json.as_bytes());
+    let backoffs = [
+        Duration::from_millis(0),
+        Duration::from_millis(200),
+        Duration::from_millis(800),
+    ];
+    let mut delivered_at: Option<i64> = None;
+    let mut attempts: i64 = 0;
+
+    for delay in backoffs {
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
+        }
+        attempts += 1;
+        let _ = sqlx::query("UPDATE monitor_alerts SET attempts = ? WHERE id = ?")
+            .bind(attempts)
+            .bind(&alert_id)
+            .execute(journal.pool())
+            .await;
+        let sent = http
+            .post(&monitor.webhook_url)
+            .header("Content-Type", "application/json")
+            .header("X-Velon-Signature", &signature)
+            .header("X-Velon-Event", kind)
+            .header("X-Velon-Alert-Id", &alert_id)
+            .body(body_json.clone())
+            .timeout(Duration::from_secs(5))
+            .send()
+            .await;
+        if let Ok(resp) = sent
+            && resp.status().is_success()
+        {
+            let ts = unix_now();
+            delivered_at = Some(ts);
+            let _ = sqlx::query("UPDATE monitor_alerts SET delivered_at = ? WHERE id = ?")
+                .bind(ts)
+                .bind(&alert_id)
+                .execute(journal.pool())
+                .await;
+            break;
+        }
+    }
+
+    Ok(MonitorAlertView {
+        id: alert_id,
+        monitor_id: monitor.id.clone(),
+        kind: kind.to_owned(),
+        before_snapshot_id: before_snapshot_id.map(ToOwned::to_owned),
+        after_snapshot_id: after_snapshot_id.map(ToOwned::to_owned),
+        payload: serde_json::from_str(&body_json).unwrap_or(serde_json::Value::Null),
+        created_at,
+        delivered_at,
+        attempts,
+    })
+}
+
+/// Poll one active monitor once: observe wallet, diff against `last_snapshot_id`, persist and
+/// deliver signed HMAC webhooks for `authority.added`, `authority.changed`, and `authority.removed`.
+pub async fn poll_monitor_once(
+    state: &V1State,
+    http: &reqwest::Client,
+    monitor: &MonitorRow,
+) -> Result<Vec<MonitorAlertView>, Error> {
+    let owner: Pubkey = monitor
+        .address
+        .parse()
+        .map_err(|_| Error::InvalidObservation("invalid monitor address"))?;
+    let catalog = state.current_catalog();
+    let inspection = observe_wallet_in_process(
+        &state.client,
+        &state.journal,
+        &state.feature_cache,
+        &catalog,
+        owner,
+        &monitor.protocols,
+    )
+    .await?;
+
+    let mut emitted = Vec::new();
+    let new_snapshot_id = inspection.state_version.clone();
+    let new_slot = inspection.slot;
+
+    if let Some(prev_id) = &monitor.last_snapshot_id {
+        if new_snapshot_id.as_deref() != Some(prev_id.as_str()) {
+            let changes = match (&new_snapshot_id, state.journal.replay(prev_id).await) {
+                (Some(after_id), Ok(before_rec)) => {
+                    if let Ok(after_rec) = state.journal.replay(after_id).await {
+                        diff_wallet_records(&before_rec, &after_rec).unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    }
+                }
+                // All delegations cleared -> every grant in `before_rec` was removed.
+                (None, Ok(before_rec)) => {
+                    if let crate::Projection::Compiled { authorizations } = before_rec.projection {
+                        authorizations
+                            .into_iter()
+                            .map(|a| AuthorizationChange::Removed {
+                                authorization: Box::new(a),
+                            })
+                            .collect()
+                    } else {
+                        Vec::new()
+                    }
+                }
+                _ => Vec::new(),
+            };
+            for change in changes {
+                let kind = match &change {
+                    AuthorizationChange::Added { .. } => "authority.added",
+                    AuthorizationChange::Changed { .. } => "authority.changed",
+                    AuthorizationChange::Removed { .. } => "authority.removed",
+                };
+                let summary = summarize_change(&change, inspection.unix_timestamp);
+                let alert = enqueue_and_deliver_alert(
+                    &state.journal,
+                    http,
+                    monitor,
+                    kind,
+                    Some(prev_id.as_str()),
+                    new_snapshot_id.as_deref(),
+                    serde_json::json!({
+                        "change": change,
+                        "summary": summary,
+                        "slot": new_slot,
+                    }),
+                )
+                .await?;
+                emitted.push(alert);
+            }
+        }
+    } else if monitor.last_slot.is_some() && !inspection.authorizations.is_empty() {
+        // Transition from previously-empty baseline to newly added authorizations.
+        for auth in &inspection.authorizations {
+            let change = AuthorizationChange::Added {
+                authorization: Box::new(auth.authorization.clone()),
+            };
+            let summary = summarize_change(&change, inspection.unix_timestamp);
+            let alert = enqueue_and_deliver_alert(
+                &state.journal,
+                http,
+                monitor,
+                "authority.added",
+                None,
+                new_snapshot_id.as_deref(),
+                serde_json::json!({
+                    "change": change,
+                    "summary": summary,
+                    "slot": new_slot,
+                }),
+            )
+            .await?;
+            emitted.push(alert);
+        }
+    }
+
+    sqlx::query("UPDATE monitors SET last_snapshot_id = ?, last_slot = ? WHERE id = ?")
+        .bind(&new_snapshot_id)
+        .bind(i64::try_from(new_slot).unwrap_or(i64::MAX))
+        .bind(&monitor.id)
+        .execute(state.journal.pool())
+        .await?;
+
+    Ok(emitted)
+}
+
+/// Poll every currently active monitor once (useful for tests and explicit sweeps).
+pub async fn poll_all_monitors_once(
+    state: &V1State,
+    http: &reqwest::Client,
+) -> Result<Vec<MonitorAlertView>, Error> {
+    let monitors = load_active_monitors(&state.journal).await?;
+    let mut alerts = Vec::new();
+    for monitor in &monitors {
+        if let Ok(mut found) = poll_monitor_once(state, http, monitor).await {
+            alerts.append(&mut found);
+        }
+    }
+    Ok(alerts)
+}
+
+/// Emit `program.upgraded` / `program.authority_changed` alerts to every active monitor on that cluster.
+pub async fn emit_program_upgrade_alerts(
+    state: &V1State,
+    http: &reqwest::Client,
+    event: &ProgramUpgradeEvent,
+) -> Result<Vec<MonitorAlertView>, Error> {
+    let monitors = load_active_monitors(&state.journal).await?;
+    let mut alerts = Vec::new();
+    let payload = serde_json::to_value(event)?;
+    for monitor in &monitors {
+        if monitor.cluster != event.cluster {
+            continue;
+        }
+        let alert = enqueue_and_deliver_alert(
+            &state.journal,
+            http,
+            monitor,
+            &event.kind,
+            monitor.last_snapshot_id.as_deref(),
+            monitor.last_snapshot_id.as_deref(),
+            payload.clone(),
+        )
+        .await?;
+        alerts.push(alert);
+    }
+    Ok(alerts)
+}
+
+/// Background Tokio task polling active monitors on their `poll_interval_s` schedules.
+pub fn spawn_monitor_worker(state: V1State) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let http = reqwest::Client::new();
+        let mut last_run: BTreeMap<String, Instant> = BTreeMap::new();
+        loop {
+            if let Ok(monitors) = load_active_monitors(&state.journal).await {
+                let now = Instant::now();
+                for monitor in monitors {
+                    let due = last_run.get(&monitor.id).is_none_or(|prev| {
+                        now.duration_since(*prev) >= Duration::from_secs(monitor.poll_interval_s)
+                    });
+                    if due {
+                        last_run.insert(monitor.id.clone(), now);
+                        let _ = poll_monitor_once(&state, &http, &monitor).await;
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    })
+}
+
 pub fn router(state: V1State) -> Router {
     Router::new()
         .route("/v1/wallets/:address/inspect", post(inspect_wallet))
@@ -639,6 +1244,14 @@ pub fn router(state: V1State) -> Router {
         .route("/v1/actions/revoke/verify", post(verify_revoke))
         .route("/v1/evidence/revoke/:verification_id", get(get_revoke_evidence))
         .route("/v1/programs/:program_id/identity", get(get_program_identity))
+        .route("/v1/monitors", post(create_monitor).get(list_monitors))
+        .route("/v1/monitors/:id", delete(delete_monitor))
+        .route("/v1/monitors/:id/alerts", get(list_monitor_alerts))
         .layer(DefaultBodyLimit::max(V1_BODY_LIMIT))
         .with_state(state)
+}
+
+/// Production `/v1/*` router protected by Bearer API key authentication and per-tenant RPM limits.
+pub fn router_with_auth(state: V1State, auth: AuthState) -> Router {
+    router(state).layer(axum::middleware::from_fn_with_state(auth, require_v1_auth))
 }

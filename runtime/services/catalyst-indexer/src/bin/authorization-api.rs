@@ -200,8 +200,40 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 serde_json::json!({"scope_id": scope_id, "record": current})
             );
         }
+        [command, subcommand, rest @ ..] if command == "api-key" && subcommand == "create" => {
+            let mut tenant: Option<String> = None;
+            let mut tier: Option<String> = None;
+            let mut rpm: Option<u32> = None;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--tenant" if i + 1 < rest.len() => {
+                        tenant = Some(rest[i + 1].clone());
+                        i += 2;
+                    }
+                    "--tier" if i + 1 < rest.len() => {
+                        tier = Some(rest[i + 1].clone());
+                        i += 2;
+                    }
+                    "--rpm" if i + 1 < rest.len() => {
+                        rpm = Some(rest[i + 1].parse()?);
+                        i += 2;
+                    }
+                    other => {
+                        return Err(format!("unknown flag for api-key create: {other}").into());
+                    }
+                }
+            }
+            let tenant = tenant.ok_or("api-key create requires --tenant <id>")?;
+            let tier = tier.ok_or("api-key create requires --tier <tier>")?;
+            let rpm = rpm.ok_or("api-key create requires --rpm <n>")?;
+            let created =
+                catalyst_indexer::auth::create_api_key(&journal, &tenant, &tier, rpm).await?;
+            println!("{}", serde_json::to_string_pretty(&created)?);
+        }
         [command, address] if command == "serve" => {
             let mut app = router(journal.clone());
+            let mut background_tasks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
             if let Ok(url) = std::env::var("RPC_URL") {
                 let client = RpcClient::new_with_timeout_and_commitment(
                     url.clone(),
@@ -223,13 +255,42 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     }
                     _ => Catalog::new(Vec::new())?,
                 };
+                let feature_cache = catalyst_indexer::features::FeatureCache::new();
                 let v1_state = catalyst_indexer::v1::V1State::new(
-                    journal,
-                    v1_client,
-                    catalyst_indexer::features::FeatureCache::new(),
+                    journal.clone(),
+                    v1_client.clone(),
+                    feature_cache.clone(),
                     initial_catalog,
                 );
-                app = app.merge(catalyst_indexer::v1::router(v1_state));
+                let catalog_manager = catalyst_indexer::catalog_manager::CatalogManager::new(
+                    v1_client,
+                    journal.clone(),
+                    feature_cache,
+                    v1_state.catalog.clone(),
+                );
+                if std::env::var("LIVE_CATALOG").is_err() {
+                    let _ = catalog_manager.refresh_catalog().await;
+                }
+                let http = reqwest::Client::new();
+                let alert_state = v1_state.clone();
+                background_tasks.push(catalog_manager.spawn_poller(
+                    Duration::from_secs(60),
+                    move |event| {
+                        let state = alert_state.clone();
+                        let http = http.clone();
+                        async move {
+                            let _ = catalyst_indexer::v1::emit_program_upgrade_alerts(
+                                &state, &http, &event,
+                            )
+                            .await;
+                        }
+                    },
+                ));
+                background_tasks.push(catalyst_indexer::v1::spawn_monitor_worker(
+                    v1_state.clone(),
+                ));
+                let auth_state = catalyst_indexer::auth::AuthState::new(journal);
+                app = app.merge(catalyst_indexer::v1::router_with_auth(v1_state, auth_state));
             }
             let listener = tokio::net::TcpListener::bind(address).await?;
             axum::serve(listener, app)
@@ -237,10 +298,13 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     let _ = tokio::signal::ctrl_c().await;
                 })
                 .await?;
+            for handle in background_tasks {
+                handle.abort();
+            }
         }
         _ => {
             return Err(
-                "usage: authorization-api identity | capture PROGRAM | observe CATALOG SCOPE | import CATALOG SNAPSHOT | replay ID | simulate-revoke ID SOURCE | latest ID | serve ADDRESS | history-backfill ADDRESS PAGES SOURCE | history-recent ADDRESS PAGES SOURCE | history-reconcile LIMIT SOURCE | history-worker LIMIT SOURCE | history CLUSTER ADDRESS | history-block SLOT SOURCE | history-block-evidence CLUSTER SLOT"
+                "usage: authorization-api identity | api-key create --tenant ID --tier TIER --rpm N | capture PROGRAM | observe CATALOG SCOPE | import CATALOG SNAPSHOT | replay ID | simulate-revoke ID SOURCE | latest ID | serve ADDRESS | history-backfill ADDRESS PAGES SOURCE | history-recent ADDRESS PAGES SOURCE | history-reconcile LIMIT SOURCE | history-worker LIMIT SOURCE | history CLUSTER ADDRESS | history-block SLOT SOURCE | history-block-evidence CLUSTER SLOT"
                     .into(),
             );
         }
