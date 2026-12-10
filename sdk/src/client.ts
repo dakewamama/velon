@@ -311,8 +311,23 @@ export interface ProofProvenance {
   created_at: number;
 }
 
+export interface OtterSecStatus {
+  is_verified: boolean;
+  message?: string;
+  on_chain_hash?: string;
+  executable_hash?: string;
+  repo_url?: string;
+  commit?: string;
+  last_verified_at?: string;
+  lib_name?: string;
+  is_frozen?: boolean;
+  is_closed?: boolean;
+  status_url: string;
+  matches_observed_elf: boolean;
+}
+
 export interface ProgramAttestation {
-  status: "certified" | "mismatch" | "uncatalogued";
+  status: "certified" | "verified" | "mismatch" | "uncatalogued";
   matched_registry_id: string | null;
   proof_provenance: ProofProvenance | null;
 }
@@ -331,6 +346,7 @@ export interface ProgramIdentityResponse {
   runtime: RuntimeEvidence;
   runtime_warnings: string[];
   attestation: ProgramAttestation;
+  ottersec?: OtterSecStatus;
 }
 
 export interface RegisterAttestationRequest {

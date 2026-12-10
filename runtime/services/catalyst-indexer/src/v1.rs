@@ -7,6 +7,7 @@ use crate::{
     diff_records, diff_wallet_records,
     features::FeatureCache,
     market::{MarketClient, extract_action_source, is_spend_exposure_grant},
+    ottersec::{OtterSecClient, OtterSecStatus},
     rpc::{
         self, Kind, Scope, WalletInspection, observe_catalogued_cached,
         observe_wallet_with_balances, revalidate_action, simulate_action, verify_action,
@@ -46,6 +47,7 @@ pub struct V1State {
     pub catalog: Arc<RwLock<Catalog>>,
     pub catalog_manager: Option<CatalogManager>,
     pub market: MarketClient,
+    pub ottersec: OtterSecClient,
 }
 
 impl V1State {
@@ -62,6 +64,7 @@ impl V1State {
             catalog: Arc::new(RwLock::new(catalog)),
             catalog_manager: None,
             market: MarketClient::from_env(),
+            ottersec: OtterSecClient::disabled(),
         }
     }
 
@@ -72,6 +75,11 @@ impl V1State {
 
     pub fn with_market(mut self, market: MarketClient) -> Self {
         self.market = market;
+        self
+    }
+
+    pub fn with_ottersec(mut self, ottersec: OtterSecClient) -> Self {
+        self.ottersec = ottersec;
         self
     }
 
@@ -584,6 +592,8 @@ pub struct ProgramIdentityResponse {
     pub runtime: cataloger::executable::RuntimeEvidence,
     pub runtime_warnings: Vec<String>,
     pub attestation: ProgramAttestation,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ottersec: Option<OtterSecStatus>,
 }
 
 #[derive(Deserialize)]
@@ -934,7 +944,7 @@ async fn get_program_identity(
                 .verify_execution(programdata_address, clock.slot, &identity)
                 .is_ok()
         });
-    let attestation = resolve_program_attestation(
+    let mut attestation = resolve_program_attestation(
         &state.journal,
         &cluster,
         &program_id.to_string(),
@@ -943,6 +953,48 @@ async fn get_program_identity(
     )
     .await
     .map_err(api_error)?;
+    let ottersec = if attestation.status == "uncatalogued" {
+        let lookup = state
+            .ottersec
+            .lookup(&cluster, &program_id.to_string(), &unpadded_elf_hash)
+            .await;
+        if let Some(osec) = &lookup
+            && osec.is_verified
+        {
+            let provenance = ProofProvenance {
+                label: osec
+                    .lib_name
+                    .clone()
+                    .unwrap_or_else(|| "OtterSec Verified Build".into()),
+                verifier_kind: "ottersec-verify".into(),
+                source_repo: osec.repo_url.clone().unwrap_or_default(),
+                source_commit: osec.commit.clone().unwrap_or_default(),
+                toolchain: "solana-verify".into(),
+                proof_theorem: None,
+                proof_axioms: Vec::new(),
+                equiv_commit: None,
+                artifact_url: Some(osec.status_url.clone()),
+                registered_by_tenant: "ottersec:verify.osec.io".into(),
+                created_at: 0,
+            };
+            if osec.matches_observed_elf {
+                attestation = ProgramAttestation {
+                    status: "verified".into(),
+                    matched_registry_id: Some(format!("ottersec:{program_id}")),
+                    proof_provenance: Some(provenance),
+                };
+            } else {
+                attestation = ProgramAttestation {
+                    status: "mismatch".into(),
+                    matched_registry_id: None,
+                    proof_provenance: Some(provenance),
+                };
+            }
+        }
+        lookup
+    } else {
+        None
+    };
     Ok(Json(ProgramIdentityResponse {
         cluster,
         program_id: program_id.to_string(),
@@ -957,6 +1009,7 @@ async fn get_program_identity(
         runtime,
         runtime_warnings,
         attestation,
+        ottersec,
     }))
 }
 

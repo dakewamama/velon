@@ -269,7 +269,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     v1_state.catalog.clone(),
                 );
                 let _ = catalog_manager.load_certified_programs().await;
-                let v1_state = v1_state.with_catalog_manager(catalog_manager.clone());
+                let v1_state = v1_state
+                    .with_catalog_manager(catalog_manager.clone())
+                    .with_ottersec(catalyst_indexer::ottersec::OtterSecClient::from_env());
                 let http = reqwest::Client::new();
                 let alert_state = v1_state.clone();
                 background_tasks.push(catalog_manager.spawn_poller(

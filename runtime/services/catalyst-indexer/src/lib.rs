@@ -36,6 +36,7 @@ pub mod extractor;
 pub mod features;
 pub mod history;
 pub mod market;
+pub mod ottersec;
 pub mod rpc;
 pub mod summary;
 pub mod types;

@@ -2,7 +2,7 @@ use axum::{
     Json, Router,
     body::Body,
     http::{HeaderMap, Request, StatusCode},
-    routing::post,
+    routing::{get, post},
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use cataloger::Catalog;
@@ -11,6 +11,7 @@ use catalyst_indexer::{
     auth::{AuthState, create_api_key},
     catalog_manager::CatalogManager,
     features::FeatureCache,
+    ottersec::{OtterSecClient, OtterSecConfig},
     rpc,
     v1::{
         MonitorAlertView, MonitorView, ProgramIdentityResponse, RegisteredAttestationView,
@@ -689,4 +690,382 @@ async fn door1_certified_sbpf_v3_oracle_attestation_drift_and_webhooks() {
         !captured.runtime_warnings.is_empty(),
         "expected graceful runtime warning for unknown active feature"
     );
+}
+
+#[tokio::test]
+async fn ottersec_verifiable_build_lookup_cache_mismatch_and_degradation() {
+    let program_verified = Pubkey::new_unique();
+    let pda_verified = get_program_data_address(&program_verified);
+    let program_unverified = Pubkey::new_unique();
+    let pda_unverified = get_program_data_address(&program_unverified);
+    let authority = Pubkey::new_unique();
+
+    let mut text_v1 = Vec::new();
+    text_v1.extend_from_slice(&[0xb7, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
+    text_v1.extend_from_slice(&[0x95, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
+    let elf_v1 = build_lean_svm_v3_elf(b"ottersec-v1", &text_v1);
+    let mut elf_v1_padded = elf_v1.clone();
+    elf_v1_padded.extend_from_slice(&vec![0u8; 512]);
+    let hash_v1_hex = cataloger::executable::unpadded_elf_hash(&elf_v1)
+        .strip_prefix("sha256:")
+        .unwrap()
+        .to_owned();
+
+    let mut text_v2 = Vec::new();
+    text_v2.extend_from_slice(&[0xb7, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00]);
+    text_v2.extend_from_slice(&[0x95, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
+    let elf_v2 = build_lean_svm_v3_elf(b"ottersec-v2", &text_v2);
+
+    let stage = Arc::new(AtomicUsize::new(0));
+    let stage_rpc = stage.clone();
+    let elf_v1_rpc = elf_v1_padded.clone();
+    let elf_v2_rpc = elf_v2.clone();
+    let features_fixture: Value =
+        serde_json::from_str(include_str!("fixtures/mainnet-features-response.json")).unwrap();
+    let feature_entries = features_fixture["result"]["value"].as_array().unwrap().clone();
+
+    let rpc_router = Router::new().route(
+        "/",
+        post(move |Json(req): Json<Value>| {
+            let stage = stage_rpc.clone();
+            let elf_v1 = elf_v1_rpc.clone();
+            let elf_v2 = elf_v2_rpc.clone();
+            let feature_entries = feature_entries.clone();
+            async move {
+                let id = req["id"].clone();
+                let method = req["method"].as_str().unwrap_or("");
+                let s = stage.load(Ordering::SeqCst);
+                let cur_slot = SLOT + (s as u64) * 5;
+                let result = match method {
+                    "getGenesisHash" => json!(MAINNET_CLUSTER),
+                    "getEpochInfo" => json!({
+                        "absoluteSlot": cur_slot,
+                        "blockHeight": cur_slot,
+                        "epoch": EPOCH,
+                        "slotIndex": 100,
+                        "slotsInEpoch": 432000,
+                        "transactionCount": 1
+                    }),
+                    "getProgramAccounts" => json!({
+                        "context": { "slot": cur_slot },
+                        "value": feature_entries
+                    }),
+                    "getMultipleAccounts" => {
+                        let keys: Vec<String> = req["params"][0]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .map(|k| k.as_str().unwrap().to_owned())
+                            .collect();
+                        let values: Vec<Value> = keys
+                            .iter()
+                            .map(|k| {
+                                if k == &sysvar::clock::id().to_string() {
+                                    let clock = Clock {
+                                        slot: cur_slot,
+                                        epoch_start_timestamp: TIMESTAMP - 1000,
+                                        epoch: EPOCH,
+                                        leader_schedule_epoch: EPOCH + 1,
+                                        unix_timestamp: TIMESTAMP + (s as i64) * 5,
+                                    };
+                                    ui_account_json(&Account {
+                                        lamports: 1,
+                                        data: bincode::serialize(&clock).unwrap(),
+                                        owner: sysvar::id(),
+                                        executable: false,
+                                        rent_epoch: u64::MAX,
+                                    })
+                                } else if k == &program_verified.to_string() {
+                                    ui_account_json(&Account {
+                                        lamports: 1_141_440,
+                                        data: bincode::serialize(
+                                            &UpgradeableLoaderState::Program {
+                                                programdata_address: pda_verified,
+                                            },
+                                        )
+                                        .unwrap(),
+                                        owner: bpf_loader_upgradeable::id(),
+                                        executable: true,
+                                        rent_epoch: u64::MAX,
+                                    })
+                                } else if k == &pda_verified.to_string() {
+                                    let elf = if s == 0 { &elf_v1 } else { &elf_v2 };
+                                    let mut data = bincode::serialize(
+                                        &UpgradeableLoaderState::ProgramData {
+                                            slot: SLOT - 10 + (s as u64) * 5,
+                                            upgrade_authority_address: Some(authority),
+                                        },
+                                    )
+                                    .unwrap();
+                                    data.resize(
+                                        UpgradeableLoaderState::size_of_programdata_metadata(),
+                                        0,
+                                    );
+                                    data.extend_from_slice(elf);
+                                    ui_account_json(&Account {
+                                        lamports: 10_000_000,
+                                        data,
+                                        owner: bpf_loader_upgradeable::id(),
+                                        executable: false,
+                                        rent_epoch: u64::MAX,
+                                    })
+                                } else if k == &program_unverified.to_string() {
+                                    ui_account_json(&Account {
+                                        lamports: 1_141_440,
+                                        data: bincode::serialize(
+                                            &UpgradeableLoaderState::Program {
+                                                programdata_address: pda_unverified,
+                                            },
+                                        )
+                                        .unwrap(),
+                                        owner: bpf_loader_upgradeable::id(),
+                                        executable: true,
+                                        rent_epoch: u64::MAX,
+                                    })
+                                } else if k == &pda_unverified.to_string() {
+                                    let mut data = bincode::serialize(
+                                        &UpgradeableLoaderState::ProgramData {
+                                            slot: SLOT - 20,
+                                            upgrade_authority_address: None,
+                                        },
+                                    )
+                                    .unwrap();
+                                    data.resize(
+                                        UpgradeableLoaderState::size_of_programdata_metadata(),
+                                        0,
+                                    );
+                                    data.extend_from_slice(&elf_v1);
+                                    ui_account_json(&Account {
+                                        lamports: 10_000_000,
+                                        data,
+                                        owner: bpf_loader_upgradeable::id(),
+                                        executable: false,
+                                        rent_epoch: u64::MAX,
+                                    })
+                                } else {
+                                    Value::Null
+                                }
+                            })
+                            .collect();
+                        json!({ "context": { "slot": cur_slot }, "value": values })
+                    }
+                    other => panic!("unexpected rpc method: {other}"),
+                };
+                Json(json!({ "jsonrpc": "2.0", "id": id, "result": result }))
+            }
+        }),
+    );
+
+    let rpc_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let rpc_addr = rpc_listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(rpc_listener, rpc_router).await.unwrap() });
+
+    let osec_calls = Arc::new(AtomicUsize::new(0));
+    let osec_calls_h = osec_calls.clone();
+    let hash_v1_h = hash_v1_hex.clone();
+    let verified_id_str = program_verified.to_string();
+    let unverified_id_str = program_unverified.to_string();
+    let osec_router = Router::new().route(
+        "/status/:program_id",
+        get(move |axum::extract::Path(pid): axum::extract::Path<String>| {
+            let calls = osec_calls_h.clone();
+            let hash_v1 = hash_v1_h.clone();
+            let verified_id = verified_id_str.clone();
+            let unverified_id = unverified_id_str.clone();
+            async move {
+                calls.fetch_add(1, Ordering::SeqCst);
+                if pid == verified_id {
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "is_verified": true,
+                            "message": "On chain program verified",
+                            "on_chain_hash": hash_v1,
+                            "executable_hash": hash_v1,
+                            "last_verified_at": "2026-12-10T18:00:00Z",
+                            "repo_url": "https://github.com/Squads-Protocol/v4",
+                            "commit": "3742e5521a3e833f24a4c6bc024dd1aa5385d010",
+                            "lib_name": "squads_multisig_program",
+                            "is_frozen": false,
+                            "is_closed": false
+                        })),
+                    )
+                } else if pid == unverified_id {
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "is_verified": false,
+                            "message": "On chain program not verified"
+                        })),
+                    )
+                } else {
+                    (StatusCode::NOT_FOUND, Json(json!({ "error": "not found" })))
+                }
+            }
+        }),
+    );
+
+    let osec_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let osec_addr = osec_listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(osec_listener, osec_router).await.unwrap() });
+
+    let journal = Journal::open("sqlite::memory:").await.unwrap();
+    let created = create_api_key(&journal, "osec-tenant", "pro", 120)
+        .await
+        .unwrap();
+    let auth_header = format!("Bearer {}", created.api_key);
+    let rpc_client = Arc::new(RpcClient::new_with_commitment(
+        format!("http://{rpc_addr}"),
+        CommitmentConfig::finalized(),
+    ));
+    let ottersec = OtterSecClient::new(OtterSecConfig {
+        base_url: Some(format!("http://{osec_addr}")),
+        cache_ttl_s: 300,
+        timeout_s: 5,
+        mainnet_only: true,
+    });
+    let state = V1State::new(
+        journal.clone(),
+        rpc_client.clone(),
+        FeatureCache::new(),
+        Catalog::new(Vec::new()).unwrap(),
+    )
+    .with_ottersec(ottersec);
+    let app = router_with_auth(state, AuthState::new(journal.clone()));
+
+    // 1. Live OtterSec verified build lookup matches live unpadded ELF hash.
+    let resp1 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!("/v1/programs/{program_verified}/identity"))
+                .header("Authorization", &auth_header)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp1.status(), StatusCode::OK);
+    let body1: ProgramIdentityResponse = serde_json::from_slice(
+        &axum::body::to_bytes(resp1.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(body1.attestation.status, "verified");
+    assert_eq!(
+        body1.attestation.matched_registry_id.as_deref(),
+        Some(format!("ottersec:{program_verified}").as_str())
+    );
+    let prov = body1.attestation.proof_provenance.as_ref().unwrap();
+    assert_eq!(prov.verifier_kind, "ottersec-verify");
+    assert_eq!(prov.label, "squads_multisig_program");
+    assert_eq!(prov.source_repo, "https://github.com/Squads-Protocol/v4");
+    assert_eq!(prov.source_commit, "3742e5521a3e833f24a4c6bc024dd1aa5385d010");
+    let osec1 = body1.ottersec.as_ref().unwrap();
+    assert!(osec1.is_verified);
+    assert!(osec1.matches_observed_elf);
+    assert_eq!(osec_calls.load(Ordering::SeqCst), 1);
+
+    // 2. Second request serves OtterSec status from TTL cache with zero extra upstream calls.
+    let resp2 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!("/v1/programs/{program_verified}/identity"))
+                .header("Authorization", &auth_header)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp2.status(), StatusCode::OK);
+    assert_eq!(osec_calls.load(Ordering::SeqCst), 1);
+
+    // 3. On-chain binary swaps to elf_v2 while OtterSec cache still holds elf_v1 hash:
+    // Velon detects the drift immediately and reports attestation.status = "mismatch".
+    stage.store(1, Ordering::SeqCst);
+    let resp3 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!("/v1/programs/{program_verified}/identity"))
+                .header("Authorization", &auth_header)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp3.status(), StatusCode::OK);
+    let body3: ProgramIdentityResponse = serde_json::from_slice(
+        &axum::body::to_bytes(resp3.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(body3.attestation.status, "mismatch");
+    assert!(body3.attestation.matched_registry_id.is_none());
+    assert!(!body3.ottersec.as_ref().unwrap().matches_observed_elf);
+    assert_eq!(osec_calls.load(Ordering::SeqCst), 1);
+
+    // 4. Unverified OtterSec response stays "uncatalogued" and attaches ottersec metadata.
+    let resp4 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!("/v1/programs/{program_unverified}/identity"))
+                .header("Authorization", &auth_header)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp4.status(), StatusCode::OK);
+    let body4: ProgramIdentityResponse = serde_json::from_slice(
+        &axum::body::to_bytes(resp4.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(body4.attestation.status, "uncatalogued");
+    assert!(!body4.ottersec.as_ref().unwrap().is_verified);
+
+    // 5. Unreachable OtterSec upstream degrades cleanly to "uncatalogued" without failing identity reads.
+    let dead_state = V1State::new(
+        journal.clone(),
+        rpc_client,
+        FeatureCache::new(),
+        Catalog::new(Vec::new()).unwrap(),
+    )
+    .with_ottersec(OtterSecClient::new(OtterSecConfig {
+        base_url: Some("http://127.0.0.1:1".into()),
+        cache_ttl_s: 60,
+        timeout_s: 1,
+        mainnet_only: false,
+    }));
+    let dead_app = router_with_auth(dead_state, AuthState::new(journal));
+    let resp5 = dead_app
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!("/v1/programs/{program_unverified}/identity"))
+                .header("Authorization", &auth_header)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp5.status(), StatusCode::OK);
+    let body5: ProgramIdentityResponse = serde_json::from_slice(
+        &axum::body::to_bytes(resp5.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(body5.attestation.status, "uncatalogued");
+    assert!(body5.ottersec.is_none());
 }
