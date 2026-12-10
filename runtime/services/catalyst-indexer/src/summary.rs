@@ -835,6 +835,68 @@ pub fn summarize_authorization(
     }
 }
 
+/// Format a USD amount with commas and two decimal places (or sub-cent precision for tiny amounts).
+pub fn format_usd(amount: f64) -> String {
+    if !amount.is_finite() || amount <= 0.0 {
+        return "$0.00".into();
+    }
+    if amount < 0.01 {
+        return format!("${amount:.4}");
+    }
+    let cents = (amount * 100.0).round() as u128;
+    let whole = comma_u128(cents / 100);
+    let frac = cents % 100;
+    format!("${whole}.{frac:02}")
+}
+
+/// Append concise USD blast-radius and pool-liquidity context to an existing `plain_summary`
+/// whenever live CoinGecko market data is available.
+pub fn append_market_context(
+    base_summary: &str,
+    symbol: Option<&str>,
+    nominal_usd: Option<f64>,
+    realizable_usd: Option<f64>,
+    total_reserve_usd: Option<f64>,
+    flags: &[String],
+) -> String {
+    let Some(nom) = nominal_usd else {
+        return base_summary.to_owned();
+    };
+    let mut parts = Vec::new();
+    match symbol {
+        Some(sym) if !sym.trim().is_empty() => {
+            parts.push(format!("~{} nominal {} at risk", format_usd(nom), sym.trim()));
+        }
+        _ => {
+            parts.push(format!("~{} nominal USD at risk", format_usd(nom)));
+        }
+    }
+    if let Some(real) = realizable_usd {
+        if let Some(res) = total_reserve_usd {
+            parts.push(format!(
+                "~{} realizable drain across {} pool reserves",
+                format_usd(real),
+                format_usd(res)
+            ));
+        } else {
+            parts.push(format!("~{} realizable drain", format_usd(real)));
+        }
+    }
+    if flags.iter().any(|f| f == "illiquid_pool") {
+        parts.push("illiquid pool".into());
+    }
+    if flags.iter().any(|f| f == "ungraduated_bonding_curve") {
+        parts.push("ungraduated bonding curve".into());
+    }
+    if flags.iter().any(|f| f == "extreme_24h_volatility") {
+        parts.push("extreme 24h volatility".into());
+    }
+    if flags.iter().any(|f| f == "permanent_delegate_full_balance") {
+        parts.push("permanent delegate covers full balance".into());
+    }
+    format!("{base_summary} ({})", parts.join("; "))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

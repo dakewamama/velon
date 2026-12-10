@@ -35,6 +35,7 @@ pub mod events;
 pub mod extractor;
 pub mod features;
 pub mod history;
+pub mod market;
 pub mod rpc;
 pub mod summary;
 pub mod types;

@@ -6,9 +6,10 @@ use crate::{
     catalog_manager::{CatalogManager, ProgramUpgradeEvent},
     diff_records, diff_wallet_records,
     features::FeatureCache,
+    market::{MarketClient, extract_action_source, is_spend_exposure_grant},
     rpc::{
-        self, Kind, Scope, WalletInspection, observe_catalogued_cached, observe_wallet_in_process,
-        revalidate_action, simulate_action, verify_action,
+        self, Kind, Scope, WalletInspection, observe_catalogued_cached,
+        observe_wallet_with_balances, revalidate_action, simulate_action, verify_action,
     },
     summary::{Facts, allowance, sentence},
 };
@@ -30,7 +31,7 @@ use solana_pubkey::Pubkey;
 use solana_rpc_client::nonblocking::rpc_client::RpcClient;
 use solana_sdk_ids::{bpf_loader_upgradeable, sysvar};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     sync::{Arc, RwLock},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -44,6 +45,7 @@ pub struct V1State {
     pub feature_cache: FeatureCache,
     pub catalog: Arc<RwLock<Catalog>>,
     pub catalog_manager: Option<CatalogManager>,
+    pub market: MarketClient,
 }
 
 impl V1State {
@@ -59,11 +61,17 @@ impl V1State {
             feature_cache,
             catalog: Arc::new(RwLock::new(catalog)),
             catalog_manager: None,
+            market: MarketClient::from_env(),
         }
     }
 
     pub fn with_catalog_manager(mut self, catalog_manager: CatalogManager) -> Self {
         self.catalog_manager = Some(catalog_manager);
+        self
+    }
+
+    pub fn with_market(mut self, market: MarketClient) -> Self {
+        self.market = market;
         self
     }
 
@@ -151,7 +159,7 @@ async fn inspect_wallet(
         let _ = manager.refresh_catalog().await;
         catalog = state.current_catalog();
     }
-    let inspection = observe_wallet_in_process(
+    let (mut inspection, source_balances) = observe_wallet_with_balances(
         &state.client,
         &state.journal,
         &state.feature_cache,
@@ -161,6 +169,10 @@ async fn inspect_wallet(
     )
     .await
     .map_err(api_error)?;
+    state
+        .market
+        .enrich_inspection(&state.journal, &mut inspection, &source_balances)
+        .await;
     Ok(Json(inspection))
 }
 
@@ -984,6 +996,12 @@ pub struct CreateMonitorRequest {
     pub webhook_secret: Option<String>,
     #[serde(default = "default_poll_interval")]
     pub poll_interval_s: u64,
+    #[serde(default)]
+    pub max_total_usd_exposure: Option<f64>,
+    #[serde(default)]
+    pub max_single_grant_usd: Option<f64>,
+    #[serde(default)]
+    pub alert_on_24h_spike_pct: Option<f64>,
 }
 
 fn default_poll_interval() -> u64 {
@@ -1001,6 +1019,12 @@ pub struct MonitorView {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub webhook_secret: Option<String>,
     pub poll_interval_s: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_total_usd_exposure: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_single_grant_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alert_on_24h_spike_pct: Option<f64>,
     pub last_snapshot_id: Option<String>,
     pub last_slot: Option<u64>,
     pub active: bool,
@@ -1016,6 +1040,10 @@ pub struct MonitorRow {
     pub webhook_url: String,
     pub webhook_secret: String,
     pub poll_interval_s: u64,
+    pub max_total_usd_exposure: Option<f64>,
+    pub max_single_grant_usd: Option<f64>,
+    pub alert_on_24h_spike_pct: Option<f64>,
+    pub active_breaches: BTreeSet<String>,
     pub last_snapshot_id: Option<String>,
     pub last_slot: Option<u64>,
 }
@@ -1052,6 +1080,20 @@ async fn create_monitor(
             Json(serde_json::json!({ "error": "poll_interval_s must be between 1 and 86400" })),
         ));
     }
+    for (field, value) in [
+        ("max_total_usd_exposure", req.max_total_usd_exposure),
+        ("max_single_grant_usd", req.max_single_grant_usd),
+        ("alert_on_24h_spike_pct", req.alert_on_24h_spike_pct),
+    ] {
+        if let Some(v) = value
+            && (!v.is_finite() || v <= 0.0)
+        {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": format!("{field} must be a positive finite number") })),
+            ));
+        }
+    }
     let cluster = match req.cluster {
         Some(c) if !c.trim().is_empty() => c.trim().to_owned(),
         _ => state
@@ -1067,6 +1109,7 @@ async fn create_monitor(
             "token-2022".into(),
             "subscriptions".into(),
             "squads-v4".into(),
+            "stake".into(),
         ]
     } else {
         req.protocols
@@ -1079,8 +1122,8 @@ async fn create_monitor(
     };
 
     sqlx::query(
-        "INSERT INTO monitors (id, tenant_id, cluster, address, protocols_json, webhook_url, webhook_secret, poll_interval_s, last_snapshot_id, last_slot, active)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, 1)",
+        "INSERT INTO monitors (id, tenant_id, cluster, address, protocols_json, webhook_url, webhook_secret, poll_interval_s, max_total_usd_exposure, max_single_grant_usd, alert_on_24h_spike_pct, active_breaches_json, last_snapshot_id, last_slot, active)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '{}', NULL, NULL, 1)",
     )
     .bind(&id)
     .bind(&tenant_id)
@@ -1090,6 +1133,9 @@ async fn create_monitor(
     .bind(&req.webhook_url)
     .bind(&webhook_secret)
     .bind(i64::try_from(req.poll_interval_s).unwrap_or(60))
+    .bind(req.max_total_usd_exposure)
+    .bind(req.max_single_grant_usd)
+    .bind(req.alert_on_24h_spike_pct)
     .execute(state.journal.pool())
     .await
     .map_err(|e| api_error(Error::Database(e)))?;
@@ -1105,6 +1151,9 @@ async fn create_monitor(
             webhook_url: req.webhook_url,
             webhook_secret: Some(webhook_secret),
             poll_interval_s: req.poll_interval_s,
+            max_total_usd_exposure: req.max_total_usd_exposure,
+            max_single_grant_usd: req.max_single_grant_usd,
+            alert_on_24h_spike_pct: req.alert_on_24h_spike_pct,
             last_snapshot_id: None,
             last_slot: None,
             active: true,
@@ -1112,24 +1161,34 @@ async fn create_monitor(
     ))
 }
 
+#[derive(sqlx::FromRow)]
+struct MonitorDbRow {
+    id: String,
+    tenant_id: String,
+    cluster: String,
+    address: String,
+    protocols_json: String,
+    webhook_url: String,
+    webhook_secret: String,
+    poll_interval_s: i64,
+    max_total_usd_exposure: Option<f64>,
+    max_single_grant_usd: Option<f64>,
+    alert_on_24h_spike_pct: Option<f64>,
+    active_breaches_json: String,
+    last_snapshot_id: Option<String>,
+    last_slot: Option<i64>,
+    active: i64,
+}
+
 async fn list_monitors(
     State(state): State<V1State>,
     ext: Extensions,
 ) -> ApiResult<Vec<MonitorView>> {
     let tenant_id = tenant_id_from_ext(&ext);
-    let rows: Vec<(
-        String,
-        String,
-        String,
-        String,
-        String,
-        String,
-        i64,
-        Option<String>,
-        Option<i64>,
-        i64,
-    )> = sqlx::query_as(
-        "SELECT id, tenant_id, cluster, address, protocols_json, webhook_url, poll_interval_s, last_snapshot_id, last_slot, active
+    let rows: Vec<MonitorDbRow> = sqlx::query_as(
+        "SELECT id, tenant_id, cluster, address, protocols_json, webhook_url, webhook_secret,
+                poll_interval_s, max_total_usd_exposure, max_single_grant_usd,
+                alert_on_24h_spike_pct, active_breaches_json, last_snapshot_id, last_slot, active
          FROM monitors WHERE tenant_id = ? AND active = 1 ORDER BY id ASC",
     )
     .bind(&tenant_id)
@@ -1138,22 +1197,23 @@ async fn list_monitors(
     .map_err(|e| api_error(Error::Database(e)))?;
 
     let mut out = Vec::with_capacity(rows.len());
-    for (id, tid, cluster, address, prot_json, webhook_url, interval, last_snap, last_slot, active) in
-        rows
-    {
-        let protocols: Vec<String> = serde_json::from_str(&prot_json).unwrap_or_default();
+    for row in rows {
+        let protocols: Vec<String> = serde_json::from_str(&row.protocols_json).unwrap_or_default();
         out.push(MonitorView {
-            id,
-            tenant_id: tid,
-            cluster,
-            address,
+            id: row.id,
+            tenant_id: row.tenant_id,
+            cluster: row.cluster,
+            address: row.address,
             protocols,
-            webhook_url,
+            webhook_url: row.webhook_url,
             webhook_secret: None,
-            poll_interval_s: u64::try_from(interval).unwrap_or(60),
-            last_snapshot_id: last_snap,
-            last_slot: last_slot.and_then(|s| u64::try_from(s).ok()),
-            active: active != 0,
+            poll_interval_s: u64::try_from(row.poll_interval_s).unwrap_or(60),
+            max_total_usd_exposure: row.max_total_usd_exposure,
+            max_single_grant_usd: row.max_single_grant_usd,
+            alert_on_24h_spike_pct: row.alert_on_24h_spike_pct,
+            last_snapshot_id: row.last_snapshot_id,
+            last_slot: row.last_slot.and_then(|s| u64::try_from(s).ok()),
+            active: row.active != 0,
         });
     }
     Ok(Json(out))
@@ -1237,37 +1297,37 @@ async fn list_monitor_alerts(
 }
 
 async fn load_active_monitors(journal: &Journal) -> Result<Vec<MonitorRow>, Error> {
-    let rows: Vec<(
-        String,
-        String,
-        String,
-        String,
-        String,
-        String,
-        String,
-        i64,
-        Option<String>,
-        Option<i64>,
-    )> = sqlx::query_as(
-        "SELECT id, tenant_id, cluster, address, protocols_json, webhook_url, webhook_secret, poll_interval_s, last_snapshot_id, last_slot
+    let rows: Vec<MonitorDbRow> = sqlx::query_as(
+        "SELECT id, tenant_id, cluster, address, protocols_json, webhook_url, webhook_secret,
+                poll_interval_s, max_total_usd_exposure, max_single_grant_usd,
+                alert_on_24h_spike_pct, active_breaches_json, last_snapshot_id, last_slot, active
          FROM monitors WHERE active = 1 ORDER BY id ASC",
     )
     .fetch_all(journal.pool())
     .await?;
     let mut out = Vec::with_capacity(rows.len());
-    for (id, tenant_id, cluster, address, prot_json, webhook_url, webhook_secret, interval, last_snap, last_slot) in rows {
-        let protocols: Vec<String> = serde_json::from_str(&prot_json).unwrap_or_default();
+    for row in rows {
+        let protocols: Vec<String> = serde_json::from_str(&row.protocols_json).unwrap_or_default();
+        let active_breaches: BTreeSet<String> = serde_json::from_str::<BTreeMap<String, bool>>(
+            &row.active_breaches_json,
+        )
+        .map(|m| m.into_iter().filter(|(_, v)| *v).map(|(k, _)| k).collect())
+        .unwrap_or_default();
         out.push(MonitorRow {
-            id,
-            tenant_id,
-            cluster,
-            address,
+            id: row.id,
+            tenant_id: row.tenant_id,
+            cluster: row.cluster,
+            address: row.address,
             protocols,
-            webhook_url,
-            webhook_secret,
-            poll_interval_s: u64::try_from(interval).unwrap_or(60).max(1),
-            last_snapshot_id: last_snap,
-            last_slot: last_slot.and_then(|s| u64::try_from(s).ok()),
+            webhook_url: row.webhook_url,
+            webhook_secret: row.webhook_secret,
+            poll_interval_s: u64::try_from(row.poll_interval_s).unwrap_or(60).max(1),
+            max_total_usd_exposure: row.max_total_usd_exposure,
+            max_single_grant_usd: row.max_single_grant_usd,
+            alert_on_24h_spike_pct: row.alert_on_24h_spike_pct,
+            active_breaches,
+            last_snapshot_id: row.last_snapshot_id,
+            last_slot: row.last_slot.and_then(|s| u64::try_from(s).ok()),
         });
     }
     Ok(out)
@@ -1387,7 +1447,7 @@ pub async fn poll_monitor_once(
         let _ = manager.refresh_catalog().await;
         catalog = state.current_catalog();
     }
-    let inspection = observe_wallet_in_process(
+    let (mut inspection, source_balances) = observe_wallet_with_balances(
         &state.client,
         &state.journal,
         &state.feature_cache,
@@ -1396,6 +1456,10 @@ pub async fn poll_monitor_once(
         &monitor.protocols,
     )
     .await?;
+    state
+        .market
+        .enrich_inspection(&state.journal, &mut inspection, &source_balances)
+        .await;
 
     let mut emitted = Vec::new();
     let new_snapshot_id = inspection.state_version.clone();
@@ -1527,12 +1591,160 @@ pub async fn poll_monitor_once(
         }
     }
 
-    sqlx::query("UPDATE monitors SET last_snapshot_id = ?, last_slot = ? WHERE id = ?")
-        .bind(&new_snapshot_id)
-        .bind(i64::try_from(new_slot).unwrap_or(i64::MAX))
-        .bind(&monitor.id)
-        .execute(state.journal.pool())
+    // Evaluate USD-threshold kill-switch policies on EVERY poll cycle, even when no on-chain
+    // authority changed (e.g., a long-tail token pumps past `max_single_grant_usd` or
+    // `max_total_usd_exposure`, or spikes >= `alert_on_24h_spike_pct`).
+    let mut curr_breaches: BTreeSet<String> = BTreeSet::new();
+    let mut pending_breach_payloads: Vec<(String, serde_json::Value)> = Vec::new();
+
+    if let Some(max_single) = monitor.max_single_grant_usd {
+        for auth in &inspection.authorizations {
+            if !is_spend_exposure_grant(auth) {
+                continue;
+            }
+            if let Some(mkt) = &auth.market
+                && let Some(nom) = mkt.nominal_usd_at_risk
+                && nom > max_single
+            {
+                let key = format!("grant:{}", auth.authorization.id);
+                curr_breaches.insert(key.clone());
+                if !monitor.active_breaches.contains(&key) {
+                    let source = extract_action_source(auth);
+                    pending_breach_payloads.push((
+                        key,
+                        serde_json::json!({
+                            "reason": "max_single_grant_usd",
+                            "threshold": max_single,
+                            "observed_value": nom,
+                            "state_version": auth.state_version,
+                            "authorization_id": auth.authorization.id,
+                            "protocol": auth.authorization.native_context.protocol,
+                            "source": source,
+                            "mint": mkt.mint,
+                            "symbol": mkt.symbol,
+                            "nominal_usd_at_risk": nom,
+                            "realizable_drain_usd": mkt.realizable_drain_usd,
+                            "revocable": auth.revocable,
+                            "revoke_prepare_request": {
+                                "state_version": auth.state_version,
+                                "source": source,
+                                "kind": "revoke",
+                            },
+                            "slot": new_slot,
+                        }),
+                    ));
+                }
+            }
+        }
+    }
+
+    if let Some(max_total) = monitor.max_total_usd_exposure
+        && let Some(summary) = &inspection.economy_summary
+        && summary.total_nominal_usd_at_risk > max_total
+    {
+        let key = "total_usd".to_owned();
+        curr_breaches.insert(key.clone());
+        if !monitor.active_breaches.contains(&key) {
+            let highest = summary.highest_risk_authority.as_ref();
+            let state_ver = highest
+                .and_then(|h| h.state_version.clone())
+                .or_else(|| new_snapshot_id.clone());
+            let source = highest.map(|h| h.source.clone());
+            let mint = highest.map(|h| h.mint.clone());
+            let revocable = highest.is_some_and(|h| h.revocable);
+            pending_breach_payloads.push((
+                key,
+                serde_json::json!({
+                    "reason": "max_total_usd_exposure",
+                    "threshold": max_total,
+                    "observed_value": summary.total_nominal_usd_at_risk,
+                    "state_version": state_ver,
+                    "source": source,
+                    "mint": mint,
+                    "symbol": highest.and_then(|h| h.symbol.clone()),
+                    "nominal_usd_at_risk": summary.total_nominal_usd_at_risk,
+                    "realizable_drain_usd": summary.total_realizable_drain_usd,
+                    "revocable": revocable,
+                    "highest_risk_authority": highest,
+                    "revoke_prepare_request": state_ver.as_ref().zip(source.as_ref()).map(|(sv, src)| serde_json::json!({
+                        "state_version": sv,
+                        "source": src,
+                        "kind": "revoke",
+                    })),
+                    "slot": new_slot,
+                }),
+            ));
+        }
+    }
+
+    if let Some(spike_pct) = monitor.alert_on_24h_spike_pct {
+        for auth in &inspection.authorizations {
+            if !is_spend_exposure_grant(auth) {
+                continue;
+            }
+            if let Some(mkt) = &auth.market
+                && let Some(pct) = mkt.price_change_24h_pct
+                && pct >= spike_pct
+            {
+                let key = format!("spike:{}:{}", auth.authorization.id, mkt.mint);
+                curr_breaches.insert(key.clone());
+                if !monitor.active_breaches.contains(&key) {
+                    let source = extract_action_source(auth);
+                    pending_breach_payloads.push((
+                        key,
+                        serde_json::json!({
+                            "reason": "alert_on_24h_spike_pct",
+                            "threshold": spike_pct,
+                            "observed_value": pct,
+                            "state_version": auth.state_version,
+                            "authorization_id": auth.authorization.id,
+                            "protocol": auth.authorization.native_context.protocol,
+                            "source": source,
+                            "mint": mkt.mint,
+                            "symbol": mkt.symbol,
+                            "nominal_usd_at_risk": mkt.nominal_usd_at_risk,
+                            "realizable_drain_usd": mkt.realizable_drain_usd,
+                            "revocable": auth.revocable,
+                            "revoke_prepare_request": {
+                                "state_version": auth.state_version,
+                                "source": source,
+                                "kind": "revoke",
+                            },
+                            "slot": new_slot,
+                        }),
+                    ));
+                }
+            }
+        }
+    }
+
+    for (_, payload) in pending_breach_payloads {
+        let alert = enqueue_and_deliver_alert(
+            &state.journal,
+            http,
+            monitor,
+            "exposure.threshold_breached",
+            monitor.last_snapshot_id.as_deref(),
+            new_snapshot_id.as_deref(),
+            payload,
+        )
         .await?;
+        emitted.push(alert);
+    }
+
+    let breaches_map: BTreeMap<String, bool> =
+        curr_breaches.into_iter().map(|k| (k, true)).collect();
+    let active_breaches_json = serde_json::to_string(&breaches_map)?;
+
+    sqlx::query(
+        "UPDATE monitors SET last_snapshot_id = ?, last_slot = ?, active_breaches_json = ? WHERE id = ?",
+    )
+    .bind(&new_snapshot_id)
+    .bind(i64::try_from(new_slot).unwrap_or(i64::MAX))
+    .bind(&active_breaches_json)
+    .bind(&monitor.id)
+    .execute(state.journal.pool())
+    .await?;
 
     Ok(emitted)
 }

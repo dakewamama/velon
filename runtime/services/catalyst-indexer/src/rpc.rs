@@ -2242,6 +2242,8 @@ pub struct InspectedAuthorization {
     pub revocable: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub program_identity: Option<cataloger::executable::ExecutableIdentity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub market: Option<crate::market::AuthorityMarketExposure>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -2309,6 +2311,10 @@ impl From<stake::BunkerAssessment> for StakeBunkerView {
     }
 }
 
+fn default_market_status() -> String {
+    "unavailable".into()
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct WalletInspection {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2325,6 +2331,10 @@ pub struct WalletInspection {
     pub unverified: Vec<UnverifiedAuthority>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub stake_postures: Vec<StakeBunkerView>,
+    #[serde(default = "default_market_status")]
+    pub market_status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub economy_summary: Option<crate::market::EconomySummary>,
 }
 
 struct DiscoveredTarget {
@@ -2602,6 +2612,7 @@ fn evaluate_chunk(
                 exposure: summary.exposure,
                 revocable,
                 program_identity,
+                market: None,
             });
         }
     } else {
@@ -2628,7 +2639,7 @@ fn evaluate_chunk(
 }
 
 /// In-process wallet discovery, compilation, and plain-language summarization across
-/// SPL Token, Token-2022, Subscriptions, and Squads V4 over a shared `Arc<RpcClient>`.
+/// SPL Token, Token-2022, Subscriptions, Squads V4, and Stake over a shared `Arc<RpcClient>`.
 pub async fn observe_wallet_in_process(
     client: &Arc<RpcClient>,
     journal: &Journal,
@@ -2637,6 +2648,28 @@ pub async fn observe_wallet_in_process(
     owner: Pubkey,
     protocols: &[String],
 ) -> Result<WalletInspection, Error> {
+    let (inspection, _) = observe_wallet_with_balances(
+        client,
+        journal,
+        feature_cache,
+        catalog,
+        owner,
+        protocols,
+    )
+    .await?;
+    Ok(inspection)
+}
+
+/// Same as `observe_wallet_in_process`, also returning discovered token account balances
+/// (`source_pubkey -> (raw_amount, decimals, Some(mint))`) for off-record USD market enrichment.
+pub async fn observe_wallet_with_balances(
+    client: &Arc<RpcClient>,
+    journal: &Journal,
+    feature_cache: &crate::features::FeatureCache,
+    catalog: &Catalog,
+    owner: Pubkey,
+    protocols: &[String],
+) -> Result<(WalletInspection, BTreeMap<String, (u64, Option<u8>, Option<String>)>), Error> {
     if !client.commitment().is_finalized() {
         return Err(Error::InvalidObservation("finalized commitment required"));
     }
@@ -2798,6 +2831,7 @@ pub async fn observe_wallet_in_process(
     let mut unread_accounts = 0usize;
     let mut discovered: Vec<DiscoveredTarget> = Vec::new();
     let mut balances: BTreeMap<Pubkey, (u64, Option<u8>)> = BTreeMap::new();
+    let mut balance_mints: BTreeMap<Pubkey, Pubkey> = BTreeMap::new();
     let mut mints_to_fetch: BTreeSet<Pubkey> = BTreeSet::new();
 
     // 1. SPL Token accounts with active delegates.
@@ -2809,6 +2843,7 @@ pub async fn observe_wallet_in_process(
                 ) {
                     Ok(parsed) => {
                         balances.insert(pubkey, (parsed.amount, None));
+                        balance_mints.insert(pubkey, parsed.mint);
                         if let Some(delegate) = Option::<Pubkey>::from(parsed.delegate) {
                             mints_to_fetch.insert(parsed.mint);
                             discovered.push(DiscoveredTarget {
@@ -2838,6 +2873,7 @@ pub async fn observe_wallet_in_process(
                 match StateWithExtensions::<TokenAccount>::unpack(&account.data) {
                     Ok(parsed) => {
                         balances.insert(pubkey, (parsed.base.amount, None));
+                        balance_mints.insert(pubkey, parsed.base.mint);
                         mints_to_fetch.insert(parsed.base.mint);
                         t22_candidates.push((pubkey, parsed.base));
                     }
@@ -3236,6 +3272,18 @@ pub async fn observe_wallet_in_process(
             };
             let snapshot =
                 observe_catalogued_cached(client, journal, feature_cache, scope, catalog).await?;
+            // Ensure Subscription source ATAs carry live token balances even when only `subscriptions`
+            // was requested (without scanning `spl-token` / `token-2022`).
+            for item in &chunk {
+                if let Target::Subscription { source, mint, .. } = item.target
+                    && !balances.contains_key(&source)
+                    && let Some((_, acc)) = snapshot.accounts.iter().find(|(k, _)| *k == source)
+                    && let Ok(parsed) = StateWithExtensions::<TokenAccount>::unpack(&acc.data)
+                {
+                    balances.insert(source, (parsed.base.amount, item.decimals));
+                    balance_mints.insert(source, mint);
+                }
+            }
             observed_slot = observed_slot.max(snapshot.observation.slot);
             observed_unix_timestamp = snapshot.observation.unix_timestamp;
             scopes_observed += 1;
@@ -3310,25 +3358,40 @@ pub async fn observe_wallet_in_process(
     let targets_verified = targets_discovered.saturating_sub(targets_unverified);
     let state_version = state_versions.first().cloned();
 
-    Ok(WalletInspection {
-        state_version,
-        scope_id: primary_scope_id,
-        state_versions,
-        cluster,
-        slot: observed_slot,
-        unix_timestamp: observed_unix_timestamp,
-        coverage: InspectionCoverage {
-            complete: unread_accounts == 0 && targets_unverified == 0 && runtime_warnings.is_empty(),
-            protocols_checked,
-            scopes_observed,
-            targets_discovered,
-            targets_verified,
-            targets_unverified,
-            unread_accounts,
+    let source_balances: BTreeMap<String, (u64, Option<u8>, Option<String>)> = balances
+        .into_iter()
+        .map(|(pk, (amt, dec))| {
+            let mint = balance_mints.get(&pk).map(|m| m.to_string());
+            (pk.to_string(), (amt, dec, mint))
+        })
+        .collect();
+
+    Ok((
+        WalletInspection {
+            state_version,
+            scope_id: primary_scope_id,
+            state_versions,
+            cluster,
+            slot: observed_slot,
+            unix_timestamp: observed_unix_timestamp,
+            coverage: InspectionCoverage {
+                complete: unread_accounts == 0
+                    && targets_unverified == 0
+                    && runtime_warnings.is_empty(),
+                protocols_checked,
+                scopes_observed,
+                targets_discovered,
+                targets_verified,
+                targets_unverified,
+                unread_accounts,
+            },
+            runtime_warnings,
+            authorizations,
+            unverified,
+            stake_postures,
+            market_status: default_market_status(),
+            economy_summary: None,
         },
-        runtime_warnings,
-        authorizations,
-        unverified,
-        stake_postures,
-    })
+        source_balances,
+    ))
 }
