@@ -28,8 +28,7 @@ import {
   type Control,
 } from "../src/control.ts";
 import { SUBSCRIPTIONS_PROGRAM, tokenCatalog, tokenCatalogAsync } from "./catalog.ts";
-import { DELEGATOR_OFFSET, delegation, discoverDelegations, plan, type Delegation } from "./subscriptions.ts";
-import { planName } from "../src/plain.ts";
+import { delegation, plan, type Delegation } from "./subscriptions.ts";
 import { rpcReader } from "./rpc-read.ts";
 import { rpcResponse } from "./rpc-response.ts";
 import type { Live } from "../src/server.ts";
@@ -445,87 +444,6 @@ if (process.env.RPC_URL) {
     const fraction = (units % base).toString().padStart(scale, "0").replace(/0+$/, "");
     return `${units / base}${fraction ? `.${fraction}` : ""}`;
   };
-  // A wallet's Subscriptions delegations, found where every delegation keeps its delegator. Each is
-  // listed for the console to observe; what it allows is only shown once the runtime has verified it.
-  const subscriptionsOf = async (owner: string) => {
-    const base64 = (info: Json) =>
-      Uint8Array.from(atob(text(array(object(info).data)[0])), (c) => c.charCodeAt(0));
-    const accounts = array(
-      await rpc("getProgramAccounts", [
-        SUBSCRIPTIONS_PROGRAM,
-        {
-          encoding: "base64",
-          commitment: "finalized",
-          filters: [{ memcmp: { offset: DELEGATOR_OFFSET, bytes: owner } }],
-        },
-      ]),
-    ).map(object);
-    const { entries: found, unread } = discoverDelegations(
-      accounts.map((entry) => {
-        try {
-          return { address: text(entry.pubkey), data: subscriptionData(entry.account) };
-        } catch {
-          return { address: "" };
-        }
-      }),
-      owner,
-    );
-    const planKeys = [
-      ...new Set(found.flatMap(({ value }) => (value.kind === "subscription" ? [value.plan] : []))),
-    ];
-    const planInfos = planKeys.length
-      ? array(
-          object(
-            await rpc("getMultipleAccounts", [planKeys, { encoding: "base64", commitment: "finalized" }]),
-          ).value,
-        )
-      : [];
-    const plans = new Map(
-      planKeys.map((key, index) => [key, planInfos[index] ? plan(base64(planInfos[index])) : undefined]),
-    );
-    const terms = found.map(({ address, value }) => {
-      const merchant = value.kind === "subscription" ? plans.get(value.plan) : undefined;
-      return {
-        address,
-        kind: value.kind,
-        name: merchant ? planName(merchant.metadataUri) : undefined,
-        delegate: merchant ? merchant.owner : value.delegatee,
-        mint: value.kind === "subscription" ? merchant?.mint : value.mint,
-        amount: value.amount,
-      };
-    });
-    const mintKeys = [...new Set(terms.flatMap(({ mint }) => mint ?? []))];
-    const mintInfos = mintKeys.length
-      ? array(
-          object(
-            await rpc("getMultipleAccounts", [mintKeys, { encoding: "jsonParsed", commitment: "finalized" }]),
-          ).value,
-        )
-      : [];
-    const scale = new Map(
-      mintKeys.map((key, index) => {
-        const decimals = mintInfos[index] && object(object(object(mintInfos[index]).data).parsed).info;
-        return [key, decimals ? Number(object(decimals).decimals) : undefined];
-      }),
-    );
-    const entries = terms.map(({ address, kind, name, delegate, mint, amount }) => {
-      const decimals = mint ? scale.get(mint) : undefined;
-      return {
-        program: "subscriptions",
-        source: address,
-        owner,
-        delegate,
-        mint: mint ?? NONE_MINT,
-        amount: amount.toString(),
-        ui: decimals === undefined ? amount.toString() : decimal(amount, decimals),
-        decimals,
-        extensions: [] as string[],
-        delegationKind: kind,
-        ...(name ? { planName: name } : {}),
-      };
-    });
-    return { entries, unread };
-  };
   // Address activity from finalized RPC transactions. Historical incarnation and
   // deployment attribution remain unresolved; current state never supplies historical terms.
   const histories = new Map<string, { at: number; read: Promise<Json> }>();
@@ -622,6 +540,7 @@ if (process.env.RPC_URL) {
           ui: text(entry.allowance_label),
           decimals: null,
           extensions: [],
+          ...(entry.market ? { market: entry.market } : {}),
         });
       }
       for (const item of array(inspection.unverified)) {
@@ -655,6 +574,8 @@ if (process.env.RPC_URL) {
           subscriptionsSkipped: unread,
           stateVersion: inspection.state_version ?? null,
           runtimeWarnings: inspection.runtime_warnings ?? [],
+          marketStatus: inspection.market_status ?? "unavailable",
+          economySummary: inspection.economy_summary ?? null,
         },
         { headers: { "Cache-Control": "no-store" } },
       );

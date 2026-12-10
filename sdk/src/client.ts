@@ -73,6 +73,50 @@ export interface RuntimeEvidence {
   evidence_reference: string;
 }
 
+export type MarketStatus = "live" | "cached" | "partial" | "unavailable";
+
+export interface AuthorityMarketExposure {
+  mint: string;
+  symbol?: string;
+  name?: string;
+  price_usd?: number;
+  token_balance_ui?: number;
+  delegated_allowance_ui?: number;
+  nominal_usd_at_risk?: number;
+  realizable_drain_usd?: number;
+  total_reserve_usd?: number;
+  volume_24h_usd?: number;
+  price_change_24h_pct?: number;
+  fdv_usd?: number;
+  market_cap_usd?: number;
+  coingecko_coin_id?: string;
+  launchpad_graduated?: boolean;
+  gt_score?: number;
+  market_risk_flags: string[];
+}
+
+export interface HighestRiskAuthority {
+  authorization_id: string;
+  source: string;
+  protocol: string;
+  mint: string;
+  symbol?: string;
+  nominal_usd_at_risk: number;
+  realizable_drain_usd?: number;
+  revocable: boolean;
+  state_version?: string;
+}
+
+export interface EconomySummary {
+  total_nominal_usd_at_risk: number;
+  total_realizable_drain_usd: number;
+  priced_authorities_count: number;
+  unpriced_authorities_count: number;
+  highest_risk_authority?: HighestRiskAuthority;
+  by_protocol_usd: Record<string, number>;
+  market_as_of_unix?: number;
+}
+
 export interface InspectedAuthorization {
   authorization: Record<string, unknown>;
   state_version: string;
@@ -83,6 +127,7 @@ export interface InspectedAuthorization {
   exposure?: string;
   revocable: boolean;
   program_identity?: ExecutableIdentity;
+  market?: AuthorityMarketExposure;
 }
 
 export interface UnverifiedAuthority {
@@ -140,6 +185,8 @@ export interface WalletInspection {
   authorizations: InspectedAuthorization[];
   unverified: UnverifiedAuthority[];
   stake_postures?: StakeBunkerView[];
+  market_status?: MarketStatus;
+  economy_summary?: EconomySummary;
 }
 
 export interface DiffSummaryEntry {
@@ -332,6 +379,9 @@ export interface CreateMonitorRequest {
   webhookUrl: string;
   webhookSecret?: string;
   pollIntervalSeconds?: number;
+  maxTotalUsdExposure?: number;
+  maxSingleGrantUsd?: number;
+  alertOn24hSpikePct?: number;
 }
 
 export interface MonitorView {
@@ -343,6 +393,9 @@ export interface MonitorView {
   webhook_url: string;
   webhook_secret?: string;
   poll_interval_s: number;
+  max_total_usd_exposure?: number;
+  max_single_grant_usd?: number;
+  alert_on_24h_spike_pct?: number;
   last_snapshot_id: string | null;
   last_slot: number | null;
   active: boolean;
@@ -665,6 +718,15 @@ export class VelonClient {
         ...(params.webhookSecret ? { webhook_secret: params.webhookSecret } : {}),
         ...(params.pollIntervalSeconds !== undefined
           ? { poll_interval_s: params.pollIntervalSeconds }
+          : {}),
+        ...(params.maxTotalUsdExposure !== undefined
+          ? { max_total_usd_exposure: params.maxTotalUsdExposure }
+          : {}),
+        ...(params.maxSingleGrantUsd !== undefined
+          ? { max_single_grant_usd: params.maxSingleGrantUsd }
+          : {}),
+        ...(params.alertOn24hSpikePct !== undefined
+          ? { alert_on_24h_spike_pct: params.alertOn24hSpikePct }
           : {}),
       },
       signal,

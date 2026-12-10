@@ -7,6 +7,8 @@
   "license": "MIT",
   "scripts": {
     "typecheck": "tsc --noEmit",
+    "mcp": "bun src/mcp.ts",
+    "demo:agent": "bun scripts/agent-demo.ts",
     "fixture:squads": "bun scripts/squads-fixture.ts"
   },
   "devDependencies": {

@@ -1929,17 +1929,26 @@ async function scanWallet(
   results.hidden = false;
   // The localnet index is a plain list; an owner's list also counts accounts the RPC could not describe.
   const answer = readJson(await listed.text());
-  const skipped = Array.isArray(answer) ? 0 : Number(object(answer).skipped ?? 0);
-  const subscriptionsUnread = !Array.isArray(answer) && object(answer).subscriptionsUnread === true;
-  const reported = array(Array.isArray(answer) ? answer : object(answer).accounts!)
+  const answerObj = Array.isArray(answer) ? undefined : object(answer);
+  const skipped = answerObj ? Number(answerObj.skipped ?? 0) : 0;
+  const subscriptionsUnread = answerObj?.subscriptionsUnread === true;
+  const marketStatus = typeof answerObj?.marketStatus === "string" ? answerObj.marketStatus : "unavailable";
+  const economySummary =
+    answerObj?.economySummary && typeof answerObj.economySummary === "object" && !Array.isArray(answerObj.economySummary)
+      ? object(answerObj.economySummary)
+      : undefined;
+  const reported = array(Array.isArray(answer) ? answer : answerObj!.accounts!)
     .map(object)
     .filter((entry) => entry.owner === owner);
+  const marketBySource = new Map<string, ObjectValue>();
   for (const entry of reported) {
     if (typeof entry.decimals === "number") decimals.set(text(entry.source), entry.decimals);
     if (entry.program === "subscriptions" && typeof entry.planName === "string")
       planNames.set(text(entry.source), entry.planName);
     if (entry.program === "subscriptions" && typeof entry.delegationKind === "string")
       delegationKinds.set(text(entry.source), entry.delegationKind);
+    if (entry.market && typeof entry.market === "object" && !Array.isArray(entry.market))
+      marketBySource.set(text(entry.source), object(entry.market));
   }
   // Every delegated account, SPL Token or Token-2022, is observed through the runtime.
   const owned = reported;
@@ -2296,6 +2305,32 @@ async function scanWallet(
     ),
   );
   content.append(lead);
+  const formatUsd = (value: unknown) =>
+    typeof value === "number" && Number.isFinite(value)
+      ? `$${value.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
+      : undefined;
+  if (economySummary && Number(economySummary.priced_authorities_count ?? 0) > 0) {
+    const nominal = formatUsd(economySummary.total_nominal_usd_at_risk) ?? "$0.00";
+    const realizable = formatUsd(economySummary.total_realizable_drain_usd) ?? nominal;
+    const priced = Number(economySummary.priced_authorities_count ?? 0);
+    const unpriced = Number(economySummary.unpriced_authorities_count ?? 0);
+    const highest =
+      economySummary.highest_risk_authority &&
+      typeof economySummary.highest_risk_authority === "object" &&
+      !Array.isArray(economySummary.highest_risk_authority)
+        ? object(economySummary.highest_risk_authority)
+        : undefined;
+    const topLabel = highest
+      ? ` Highest risk: ${typeof highest.symbol === "string" && highest.symbol ? highest.symbol : short(text(highest.source))} (${formatUsd(highest.nominal_usd_at_risk) ?? "$0.00"}).`
+      : "";
+    content.append(
+      node(
+        "p",
+        `Live USD blast radius (${marketStatus}): ~${nominal} nominal at risk · ~${realizable} realizable drain across ${priced} priced${unpriced ? ` and ${unpriced} unpriced` : ""} authorit${priced === 1 ? "y" : "ies"}.${topLabel}`,
+        "notice",
+      ),
+    );
+  }
   if (unread)
     content.append(
       node(
@@ -2322,13 +2357,35 @@ async function scanWallet(
     );
   // Each row is set against what its account holds now, once the wallet's balances are in.
   for (const row of cards) {
-    const held = balances.get(row.dataset.source ?? "");
+    const sourceKey = row.dataset.source ?? "";
+    const held = balances.get(sourceKey);
     const cell = row.querySelector(".row-amount");
-    if (!held || !cell || row.dataset.system === "subscriptions") continue;
-    const mint = row.dataset.mint ?? "";
-    const token = { ...tokenName(mint), decimals: TOKENS[mint]?.decimals ?? held.decimals };
-    const limit = row.dataset.limit ? BigInt(row.dataset.limit) : undefined;
-    cell.append(node("span", exposure(limit, held.amount, token), "exposure"));
+    if (held && cell && row.dataset.system !== "subscriptions") {
+      const mint = row.dataset.mint ?? "";
+      const token = { ...tokenName(mint), decimals: TOKENS[mint]?.decimals ?? held.decimals };
+      const limit = row.dataset.limit ? BigInt(row.dataset.limit) : undefined;
+      cell.append(node("span", exposure(limit, held.amount, token), "exposure"));
+    }
+    const mkt = marketBySource.get(sourceKey);
+    if (mkt && cell) {
+      const nom = formatUsd(mkt.nominal_usd_at_risk);
+      const real = formatUsd(mkt.realizable_drain_usd);
+      if (nom) {
+        const flags = Array.isArray(mkt.market_risk_flags)
+          ? mkt.market_risk_flags.filter((f): f is string => typeof f === "string")
+          : [];
+        const suffix = flags.length ? ` · ${flags.join(", ")}` : "";
+        cell.append(
+          node(
+            "span",
+            real && real !== nom
+              ? `~${nom} at risk (~${real} realizable)${suffix}`
+              : `~${nom} at risk${suffix}`,
+            "exposure",
+          ),
+        );
+      }
+    }
   }
   cards.sort((a, b) => Number(b.dataset.amount === "∞") - Number(a.dataset.amount === "∞"));
   const charging = cards.filter((row) => row.dataset.system === "subscriptions");

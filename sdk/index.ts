@@ -13,6 +13,10 @@ export {
   type StatusLabel,
   type ExecutableIdentity,
   type RuntimeEvidence,
+  type MarketStatus,
+  type AuthorityMarketExposure,
+  type HighestRiskAuthority,
+  type EconomySummary,
   type InspectedAuthorization,
   type UnverifiedAuthority,
   type InspectionCoverage,
@@ -41,3 +45,17 @@ export {
   type MonitorView,
   type MonitorAlertView,
 } from "./src/client"
+export {
+  VelonMcpServer,
+  VELON_MCP_TOOLS,
+  MCP_PROTOCOL_VERSION,
+  VELON_MCP_SERVER_NAME,
+  VELON_MCP_SERVER_VERSION,
+  loadHeadlessSignerFromEnv,
+  runStdioMcpServer,
+  type McpToolDefinition,
+  type JsonRpcRequest,
+  type JsonRpcResponse,
+  type McpToolCallResult,
+  type VelonMcpServerOptions,
+} from "./src/mcp"
