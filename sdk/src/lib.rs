@@ -4,6 +4,7 @@ use arm::{Authorization, AuthorizationChange, EvidenceBundle, NativeContext};
 use solana_instruction::Instruction;
 use solana_pubkey::Pubkey;
 
+pub mod spending_authority;
 pub mod spl;
 pub mod squads;
 pub mod subscriptions;
