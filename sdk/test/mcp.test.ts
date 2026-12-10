@@ -1,6 +1,6 @@
 import { afterEach, beforeAll, expect, test } from "bun:test";
-import { getAddressFromPublicKey } from "@solana/addresses";
-import { generateKeyPair } from "@solana/keys";
+import { getAddressEncoder, getAddressFromPublicKey } from "@solana/addresses";
+import { createKeyPairFromBytes } from "@solana/keys";
 import { createSolanaRpc } from "@solana/rpc";
 import {
   getCompiledTransactionMessageDecoder,
@@ -26,6 +26,7 @@ const decoder = getTransactionDecoder();
 const encoder = getTransactionEncoder();
 const messageDecoder = getCompiledTransactionMessageDecoder();
 let owner: CryptoKeyPair;
+let ownerSecretJson: string;
 let ownerAddress: string;
 let reviewedTxBase64: string;
 let blockhashStr: string;
@@ -36,8 +37,19 @@ afterEach(() => {
 });
 
 beforeAll(async () => {
-  owner = await generateKeyPair();
-  ownerAddress = await getAddressFromPublicKey(owner.publicKey);
+  // Deterministic 64-byte Ed25519 keypair so both in-process and stdio child tests can sign.
+  const pair = (await crypto.subtle.generateKey("Ed25519", true, ["sign", "verify"])) as CryptoKeyPair;
+  const pkcs8 = new Uint8Array(await crypto.subtle.exportKey("pkcs8", pair.privateKey));
+  const rawPriv = pkcs8.slice(pkcs8.length - 32);
+  const rawPub = new Uint8Array(await crypto.subtle.exportKey("raw", pair.publicKey));
+  const secret64 = new Uint8Array(64);
+  secret64.set(rawPriv, 0);
+  secret64.set(rawPub, 32);
+  ownerSecretJson = JSON.stringify(Array.from(secret64));
+  owner = await createKeyPairFromBytes(secret64);
+  const brandedAddress = await getAddressFromPublicKey(owner.publicKey);
+  ownerAddress = brandedAddress;
+  expect(new Uint8Array(getAddressEncoder().encode(brandedAddress))).toEqual(rawPub);
   const original = decoder.decode(
     new Uint8Array(Buffer.from(fixture.signing_transaction, "base64")),
   );
@@ -428,6 +440,8 @@ test("MCP stdio binary serves newline-delimited JSON-RPC over real stdin/stdout"
       ...process.env,
       VELON_API_URL: stack.apiUrl,
       VELON_API_KEY: stack.apiKey,
+      SOLANA_RPC_URL: stack.rpcUrl,
+      VELON_SIGNER_SECRET_JSON: ownerSecretJson,
     },
     stdin: "pipe",
     stdout: "pipe",
@@ -444,12 +458,57 @@ test("MCP stdio binary serves newline-delimited JSON-RPC over real stdin/stdout"
       method: "tools/call",
       params: { name: "velon_inspect_wallet_exposure", arguments: { address: ownerAddress } },
     }),
+    JSON.stringify({
+      jsonrpc: "2.0",
+      id: 4,
+      method: "tools/call",
+      params: {
+        name: "velon_check_program_identity",
+        arguments: { program_id: "PercoLean1111111111111111111111111111111111" },
+      },
+    }),
+    JSON.stringify({
+      jsonrpc: "2.0",
+      id: 5,
+      method: "tools/call",
+      params: {
+        name: "velon_prepare_kill_switch",
+        arguments: { state_version: "snap_longtail_01", source: fixture.source },
+      },
+    }),
+    JSON.stringify({
+      jsonrpc: "2.0",
+      id: 6,
+      method: "tools/call",
+      params: {
+        name: "velon_execute_kill_switch",
+        arguments: { state_version: "snap_longtail_01", source: fixture.source },
+      },
+    }),
+    JSON.stringify({
+      jsonrpc: "2.0",
+      id: 7,
+      method: "tools/call",
+      params: {
+        name: "velon_create_exposure_monitor",
+        arguments: {
+          address: ownerAddress,
+          webhook_url: "https://agent.example/velon-hook",
+          max_single_grant_usd: 1000,
+          max_total_usd_exposure: 5000,
+        },
+      },
+    }),
   ];
   proc.stdin.write(`${requests.join("\n")}\n`);
   proc.stdin.end();
 
-  const stdout = await new Response(proc.stdout).text();
-  const code = await proc.exited;
+  const [stdout, stderr, code] = await Promise.all([
+    new Response(proc.stdout).text(),
+    new Response(proc.stderr).text(),
+    proc.exited,
+  ]);
+  expect(stderr).toBe("");
   expect(code).toBe(0);
 
   const lines = stdout
@@ -457,11 +516,23 @@ test("MCP stdio binary serves newline-delimited JSON-RPC over real stdin/stdout"
     .split("\n")
     .filter(Boolean)
     .map((line) => JSON.parse(line) as JsonRpcResponse);
-  expect(lines).toHaveLength(3);
+  expect(lines).toHaveLength(7);
   expect(lines[0]?.id).toBe(1);
   expect(lines[1]?.id).toBe(2);
-  expect(((lines[1]?.result as { tools: unknown[] }).tools)).toHaveLength(5);
-  expect(lines[2]?.id).toBe(3);
-  const inspected = (lines[2]?.result as { structuredContent: Record<string, unknown> }).structuredContent;
-  expect(inspected.market_status).toBe("live");
+  const listedTools = (lines[1]?.result as { tools: typeof VELON_MCP_TOOLS }).tools;
+  expect(listedTools).toHaveLength(5);
+  for (const tool of listedTools) {
+    expect(tool.inputSchema.type).toBe("object");
+  }
+  const byId = new Map(lines.map((l) => [l.id, l.result as { structuredContent: Record<string, unknown>; isError?: boolean }]));
+  expect(byId.get(3)?.isError).toBeUndefined();
+  expect(byId.get(3)?.structuredContent.market_status).toBe("live");
+  expect(byId.get(4)?.isError).toBeUndefined();
+  expect((byId.get(4)?.structuredContent.attestation as Record<string, unknown>).status).toBe("certified");
+  expect(byId.get(5)?.isError).toBeUndefined();
+  expect(byId.get(5)?.structuredContent.execution_agreement).toBe(true);
+  expect(byId.get(6)?.isError).toBeUndefined();
+  expect(byId.get(6)?.structuredContent.verification_id).toBe("ver_mcp_01");
+  expect(byId.get(7)?.isError).toBeUndefined();
+  expect(byId.get(7)?.structuredContent.id).toBe("mon_mcp_1");
 });

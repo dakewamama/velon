@@ -28,9 +28,78 @@ address or connect a wallet to see its approvals on mainnet.
 | ---------------------------------- | ---------------------------------------------------------------------------------------------------- |
 | SPL Token delegate: observe        | Mainnet, devnet and a local validator; program-held delegates too                                    |
 | SPL Token delegate: revoke + proof | Mainnet, devnet and a local validator, with real wallet signing                                      |
-| Token-2022 delegates               | Revoke + proof on mainnet against the verified build; extensions that change spending stay read only |
-| Solana Subscriptions               | Read-only, from accounts captured by executed native tests                                           |
-| Squads V4 token spending limits    | Adapter in the SDK, tested by running the mainnet program locally                                    |
+| Token-2022 delegates               | Revoke + proof on mainnet against verified build; partial read-only mode for transfer-fee/hook mints |
+| Solana Subscriptions               | In-process discovery and read-only inspection, plus cancel proof tests                               |
+| Squads V4 token spending limits    | In-process discovery and autonomous multisig read-only inspection                                    |
+| Native Stake and Bunker Mode       | Zero-dep StakeStateV2 adapter with Quantum Bunker Mode posture and expiry monitoring                 |
+| Headless `/v1` B2B control plane   | In-process Rust Axum API with Bearer SHA-256 keys, per-tenant RPM limits, drift diff, and webhooks   |
+| CoinGecko long-tail USD engine     | Batched Onchain pricing (50/call Pro, 30/call Demo), realizable drain math, USD-threshold policies   |
+| Certified sBPF v3 + OtterSec       | Open Loader-v3 identity oracle with `lean-svm` proof registry and cached `verify.osec.io` lookups    |
+| Agent-native stdio MCP server      | 5 JSON-RPC 2.0 tools wrapping `@velon/sdk` for Claude, Cursor, Codex, and autonomous agent runners   |
+
+## New on Branch `wip` (Built From December 1, 2026 Onward)
+
+Branch `main` holds the original standalone retail revoke app frozen for Colosseum. Everything below was built on branch `wip` starting December 1, 2026 to turn Velon into headless B2B authorization infrastructure for wallets, treasuries, and autonomous AI agents:
+
+- **Headless Rust `/v1` Control Plane (`runtime/services/catalyst-indexer/src/v1.rs`, `auth.rs`, `summary.rs`):** Eliminated per-request CLI spawning by moving wallet discovery, ARM compilation, plain-language summarization, canonical diffing (`POST /v1/diff`), dual-verified revoke (`prepare`, `revalidate`, `verify`), and compact proof exports (`GET /v1/evidence/revoke/:id`) directly into `authorization-api serve`, protected by SHA-256 hashed Bearer API keys and per-tenant token-bucket rate limits.
+- **Storage and Caching Overhaul (`lib.rs`, `features.rs`, `rpc.rs`):** Out-of-line `program_artifacts` ELF storage (69.5x smaller Token-2022 SQLite rows while keeping `Record.id` SHA-256 hashes and offline replays 100% byte-identical), epoch-cached Solana feature sets, and in-memory `ExecutableCache` keyed by `(raw_elf_sha256, environment_hash)`.
+- **CoinGecko Long-Tail Economy Exposure Engine (`market.rs`):** Replaces the 7-token browser map with batched CoinGecko Onchain pricing (`tokens/multi` up to 50 mints on Pro/Analyst or 30 on Demo, simple-price and native SOL fallbacks, scientific-notation sub-cent precision, SQLite + 30s in-memory TTL cache). Computes `nominal_usd_at_risk`, pool-liquidity-capped `realizable_drain_usd = min(nominal, total_reserve_usd * 0.5)`, structured `market_risk_flags`, and wallet-wide `economy_summary` strictly outside the deterministic `Record.id` boundary with fail-safe `market_status: "unavailable"` degradation.
+- **USD-Threshold Kill-Switch Webhooks (`v1.rs`):** `POST /v1/monitors` accepts `max_total_usd_exposure`, `max_single_grant_usd`, and `alert_on_24h_spike_pct`. Even without an on-chain authority change, `monitor_worker` detects long-tail token pumps breaching policy caps and dispatches deduplicated HMAC-SHA256 signed `exposure.threshold_breached` webhooks carrying the exact `revoke_prepare_request` parameters.
+- **Open Certified-sBPF v3 Oracle and OtterSec Integration (`v1.rs`, `ottersec.rs`, `catalog_manager.rs`):** `GET /v1/programs/:program_id/identity` verifies any Loader-v3 sBPF v0/v3 program on the cluster, checks local `certified_programs` (supporting `lean-svm` formal proof provenance registered via `POST /v1/programs/attestations`), falls back to a cached OtterSec `https://verify.osec.io/status/{program_id}` lookup compared against Velon's live `unpadded_elf_hash`, and alerts on `program.upgraded` and `program.authority_changed`.
+- **Native Stake Authority and Quantum Bunker Mode (`sdk/src/stake.rs`):** Zero-dependency 200-byte `StakeStateV2` adapter classifying `intact`, `expiring_soon`, `expired`, `weak_custodian`, and `unlocked` lockup custody postures and emitting `stake.bunker_expiring` and `stake.bunker_expired` webhook alerts.
+- **Headless TypeScript SDK and Stdio MCP Server (`sdk/src/client.ts`, `sdk/src/mcp.ts`, `sdk/scripts/agent-demo.ts`):** `VelonClient` with pluggable signing callbacks plus a zero-bloat stdio MCP server exposing 5 tools (`velon_inspect_wallet_exposure`, `velon_check_program_identity`, `velon_prepare_kill_switch`, `velon_execute_kill_switch`, `velon_create_exposure_monitor`).
+
+See [docs/COINGECKO_HACKATHON.md](docs/COINGECKO_HACKATHON.md) for architecture details and release latency benchmarks, and [docs/DEMO_SCRIPT_3MIN.md](docs/DEMO_SCRIPT_3MIN.md) for the 3-minute walkthrough script.
+
+### Quick Start: `/v1` API and MCP Server
+
+Start `authorization-api serve` and mint an API key:
+
+```sh
+cd runtime && cargo build --release --locked --bin authorization-api
+DATABASE_URL=sqlite:///tmp/velon.db ./target/release/authorization-api api-key create \
+  --tenant dev --tier pro --rpm 120
+DATABASE_URL=sqlite:///tmp/velon.db RPC_URL=https://your-mainnet-rpc.example \
+  COINGECKO_API_KEY=CG-your-key COINGECKO_API_TIER=pro \
+  ./target/release/authorization-api serve 127.0.0.1:8080
+```
+
+Inspect a wallet with live CoinGecko USD blast radius and check program attestation:
+
+```sh
+curl -sS -X POST "http://127.0.0.1:8080/v1/wallets/<WALLET_PUBKEY>/inspect" \
+  -H "Authorization: Bearer vl_live_<YOUR_KEY>" \
+  -H "Content-Type: application/json" \
+  -d '{}'
+
+curl -sS "http://127.0.0.1:8080/v1/programs/TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA/identity" \
+  -H "Authorization: Bearer vl_live_<YOUR_KEY>"
+```
+
+Connect Claude Desktop, Cursor, or Codex to the stdio MCP server (`sdk/src/mcp.ts`):
+
+```json
+{
+  "mcpServers": {
+    "velon": {
+      "command": "bun",
+      "args": ["run", "/absolute/path/to/velon/sdk/src/mcp.ts"],
+      "env": {
+        "VELON_API_URL": "https://api.velonsecure.xyz",
+        "VELON_API_KEY": "vl_live_<YOUR_KEY>",
+        "SOLANA_RPC_URL": "https://your-mainnet-rpc.example",
+        "VELON_SIGNER_KEYPAIR_PATH": "/absolute/path/to/agent-keypair.json"
+      }
+    }
+  }
+}
+```
+
+Run the self-contained end-to-end autonomous agent demo against the compiled release binary:
+
+```sh
+cd sdk && bun run demo:agent --fixture
+```
 
 ## How the pieces fit
 
