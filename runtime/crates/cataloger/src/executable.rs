@@ -54,28 +54,8 @@ fn bytes(hash: &mut Sha256, value: &[u8]) {
     hash.update(value);
 }
 
-/// Fingerprint the upstream loader's verified image under the supplied environment.
-/// The caller derives that environment from observed features; JIT code is not compiled.
-pub fn inspect<C: ContextObject>(
-    elf: &[u8],
-    loader: Arc<BuiltinProgram<C>>,
-) -> Result<ExecutableIdentity, Box<dyn std::error::Error>> {
-    let executable = Executable::load(elf, loader.clone())?;
-    executable.verify::<RequisiteVerifier>()?;
-    let sbpf_version: u32 = match executable.get_sbpf_version() {
-        SBPFVersion::V0 => 0,
-        SBPFVersion::V3 => 3,
-        // Only the legacy and static paths with retained fixtures are supported here.
-        _ => return Err(Error::UnsupportedVersion.into()),
-    };
-    let mut relocations = BTreeMap::new();
-    if sbpf_version == 0 {
-        let aligned = AlignedMemory::<{ solana_sbpf::ebpf::HOST_ALIGN }>::from_slice(elf);
-        let parsed = Elf64::parse(aligned.as_slice())?;
-        for relocation in parsed.dynamic_relocations_table().unwrap_or_default() {
-            *relocations.entry(relocation.r_type()).or_insert(0) += 1;
-        }
-    }
+/// Domain-separated hash of the loader config and syscall registry defining the runtime environment.
+pub fn environment_hash<C: ContextObject>(loader: &BuiltinProgram<C>) -> String {
     let config = loader.get_config();
     let mut environment = Sha256::new();
     bytes(&mut environment, b"cataloger:sbpf-environment:2");
@@ -103,7 +83,32 @@ pub fn inspect<C: ContextObject>(
         environment.update(key.to_le_bytes());
         bytes(&mut environment, name);
     }
-    let environment_hash = format!("sha256:{:x}", environment.finalize());
+    format!("sha256:{:x}", environment.finalize())
+}
+
+/// Fingerprint the upstream loader's verified image under the supplied environment.
+/// The caller derives that environment from observed features; JIT code is not compiled.
+pub fn inspect<C: ContextObject>(
+    elf: &[u8],
+    loader: Arc<BuiltinProgram<C>>,
+) -> Result<ExecutableIdentity, Box<dyn std::error::Error>> {
+    let executable = Executable::load(elf, loader.clone())?;
+    executable.verify::<RequisiteVerifier>()?;
+    let sbpf_version: u32 = match executable.get_sbpf_version() {
+        SBPFVersion::V0 => 0,
+        SBPFVersion::V3 => 3,
+        // Only the legacy and static paths with retained fixtures are supported here.
+        _ => return Err(Error::UnsupportedVersion.into()),
+    };
+    let mut relocations = BTreeMap::new();
+    if sbpf_version == 0 {
+        let aligned = AlignedMemory::<{ solana_sbpf::ebpf::HOST_ALIGN }>::from_slice(elf);
+        let parsed = Elf64::parse(aligned.as_slice())?;
+        for relocation in parsed.dynamic_relocations_table().unwrap_or_default() {
+            *relocations.entry(relocation.r_type()).or_insert(0) += 1;
+        }
+    }
+    let environment_hash = environment_hash(&loader);
     let mut image = Sha256::new();
     bytes(&mut image, b"cataloger:sbpf-image:2");
     bytes(&mut image, environment_hash.as_bytes());

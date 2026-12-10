@@ -1,6 +1,6 @@
 use arm::{
-    AuthorityKind, Authorization, EffectiveAuthorization, EvidenceBundle, NativeContext, Principal,
-    Subject,
+    AuthorityKind, Authorization, AuthorizationChange, EffectiveAuthorization, EvidenceBundle,
+    NativeContext, Principal, Subject,
 };
 use axum::{
     Json, Router,
@@ -13,9 +13,11 @@ use catalyst_sdk::{self as sdk, Adapter, Context, spl, subscriptions, token2022}
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use solana_account::Account;
+use solana_loader_v3_interface::state::UpgradeableLoaderState;
 use solana_program_pack::Pack;
 use solana_pubkey::Pubkey;
 use solana_rpc_client_api::response::{Response, RpcSimulateTransactionResult};
+use solana_sdk_ids::bpf_loader_upgradeable;
 use spl_token_interface::state::Account as TokenAccount;
 use sqlx::{SqlitePool, sqlite::SqliteConnectOptions};
 use std::{
@@ -506,12 +508,215 @@ impl From<solana_rpc_client_api::client_error::Error> for Error {
     }
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CompactStoredRecord {
+    record: Record,
+    program_artifact_refs: BTreeMap<String, String>,
+}
+
+struct ExtractedArtifact {
+    sha256: String,
+    program_id: String,
+    programdata_address: String,
+    deployment_slot: i64,
+    elf: Vec<u8>,
+}
+
+/// Separate valid loader-v3 ProgramData ELF payloads into content-addressed `program_artifacts`
+/// rows while keeping the 45-byte loader metadata header in the compacted record.
+fn compact_record(record: &Record) -> (Option<CompactStoredRecord>, Vec<ExtractedArtifact>) {
+    let offset = UpgradeableLoaderState::size_of_programdata_metadata();
+    // Map programdata address -> owning program pubkey from Program accounts or catalog versions.
+    let mut program_by_data: BTreeMap<Pubkey, Pubkey> = BTreeMap::new();
+    for (address, account) in &record.snapshot.accounts {
+        if account.owner == bpf_loader_upgradeable::id()
+            && account.executable
+            && account.data.len() == UpgradeableLoaderState::size_of_program()
+            && let Ok(UpgradeableLoaderState::Program {
+                programdata_address,
+            }) = bincode::deserialize::<UpgradeableLoaderState>(&account.data)
+        {
+            program_by_data.insert(programdata_address, *address);
+        }
+    }
+    for version in &record.versions {
+        if let Some(exec) = &version.executable {
+            program_by_data
+                .entry(exec.programdata_address)
+                .or_insert(version.program_id);
+        }
+    }
+
+    let mut artifacts = Vec::new();
+    let mut refs = BTreeMap::new();
+    let mut compacted = record.clone();
+
+    for (address, account) in &mut compacted.snapshot.accounts {
+        if account.owner != bpf_loader_upgradeable::id()
+            || account.executable
+            || account.lamports == 0
+            || account.data.len() <= offset
+        {
+            continue;
+        }
+        let Ok(UpgradeableLoaderState::ProgramData { slot, .. }) =
+            bincode::deserialize::<UpgradeableLoaderState>(&account.data[..offset])
+        else {
+            continue;
+        };
+        let elf = account.data[offset..].to_vec();
+        let sha256 = format!("{:x}", Sha256::digest(&elf));
+        let program_id = program_by_data
+            .get(address)
+            .copied()
+            .unwrap_or(*address)
+            .to_string();
+        artifacts.push(ExtractedArtifact {
+            sha256: sha256.clone(),
+            program_id,
+            programdata_address: address.to_string(),
+            deployment_slot: i64::try_from(slot).unwrap_or(i64::MAX),
+            elf,
+        });
+        account.data.truncate(offset);
+        refs.insert(address.to_string(), sha256);
+    }
+
+    if refs.is_empty() {
+        (None, Vec::new())
+    } else {
+        (
+            Some(CompactStoredRecord {
+                record: compacted,
+                program_artifact_refs: refs,
+            }),
+            artifacts,
+        )
+    }
+}
+
+fn same_semantics(left: &Authorization, right: &Authorization) -> bool {
+    left.schema_version == right.schema_version
+        && left.id == right.id
+        && left.subject == right.subject
+        && left.principal == right.principal
+        && left.resource == right.resource
+        && left.capability == right.capability
+        && left.constraints == right.constraints
+        && left.usage == right.usage
+        && left.lifecycle == right.lifecycle
+        && left.delegability == right.delegability
+        && left.authority_kind == right.authority_kind
+        && left.enforcement == right.enforcement
+        && left.observability == right.observability
+        && left.native_context == right.native_context
+}
+
+fn indexed_authorizations(
+    projection: &Projection,
+) -> Result<BTreeMap<String, Authorization>, Error> {
+    let Projection::Compiled { authorizations } = projection else {
+        return Err(Error::InvalidObservation(
+            "cannot compare uncompiled projections",
+        ));
+    };
+    let mut map = BTreeMap::new();
+    for authorization in authorizations {
+        authorization
+            .validate()
+            .map_err(|_| Error::InvalidObservation("invalid authorization in projection"))?;
+        if map
+            .insert(authorization.id.clone(), authorization.clone())
+            .is_some()
+        {
+            return Err(Error::InvalidObservation(
+                "ambiguous authorization identity",
+            ));
+        }
+    }
+    Ok(map)
+}
+
+/// Canonical semantic diff between two compiled snapshots from the same scope.
+/// Mirrors `app/src/wire.ts::compare`: evidence updates alone are not semantic changes,
+/// while additions, removals, and field mutations emit canonical ARM `AuthorizationChange`s.
+pub fn diff_records(before: &Record, after: &Record) -> Result<Vec<AuthorizationChange>, Error> {
+    let start = &before.snapshot.observation;
+    let end = &after.snapshot.observation;
+    if start.cluster != end.cluster
+        || start.origin != end.origin
+        || before.snapshot.targets != after.snapshot.targets
+    {
+        return Err(Error::InvalidObservation(
+            "cannot compare observations from different scopes",
+        ));
+    }
+    diff_wallet_records(before, after)
+}
+
+/// Semantic diff between two compiled snapshots on the same cluster and origin where
+/// discovered targets may have expanded or contracted across observations (e.g., wallet monitors).
+pub fn diff_wallet_records(
+    before: &Record,
+    after: &Record,
+) -> Result<Vec<AuthorizationChange>, Error> {
+    let start = &before.snapshot.observation;
+    let end = &after.snapshot.observation;
+    if start.cluster != end.cluster || start.origin != end.origin {
+        return Err(Error::InvalidObservation(
+            "cannot compare observations from different scopes",
+        ));
+    }
+    if start.slot >= end.slot {
+        return Err(Error::InvalidObservation(
+            "comparison requires an earlier and a later observed slot",
+        ));
+    }
+    let previous = indexed_authorizations(&before.projection)?;
+    let current = indexed_authorizations(&after.projection)?;
+    let mut changes = Vec::new();
+    for (id, grant) in &previous {
+        match current.get(id) {
+            None => changes.push(AuthorizationChange::Removed {
+                authorization: Box::new(grant.clone()),
+            }),
+            Some(next) if !same_semantics(grant, next) => changes.push(AuthorizationChange::Changed {
+                before: Box::new(grant.clone()),
+                after: Box::new(next.clone()),
+            }),
+            Some(_) => {}
+        }
+    }
+    for (id, grant) in &current {
+        if !previous.contains_key(id) {
+            changes.push(AuthorizationChange::Added {
+                authorization: Box::new(grant.clone()),
+            });
+        }
+    }
+    Ok(changes)
+}
+
 #[derive(Clone)]
 pub struct Journal {
     database: SqlitePool,
 }
 
 impl Journal {
+    pub fn pool(&self) -> &SqlitePool {
+        &self.database
+    }
+
+    pub async fn stored_record_bytes(&self, id: &str) -> Result<Option<usize>, Error> {
+        let len: Option<i64> =
+            sqlx::query_scalar("SELECT LENGTH(record) FROM authority_snapshots WHERE id = ?")
+                .bind(id)
+                .fetch_optional(&self.database)
+                .await?;
+        Ok(len.map(|n| n as usize))
+    }
+
     pub async fn open(url: &str) -> Result<Self, Error> {
         let options = SqliteConnectOptions::from_str(url)?
             .create_if_missing(true)
@@ -556,8 +761,34 @@ impl Journal {
             runtime_version: RUNTIME_VERSION.into(),
             sdk_revision: SDK_REVISION.into(),
         };
-        let raw = serde_json::to_string(&record)?;
+        let (compacted, artifacts) = compact_record(&record);
+        let raw = match &compacted {
+            Some(compact) => serde_json::to_string(compact)?,
+            None => serde_json::to_string(&record)?,
+        };
         let scope_id = record.snapshot.scope_id()?;
+        let mut tx = self.database.begin().await?;
+        for artifact in &artifacts {
+            sqlx::query(
+                "INSERT INTO program_artifacts (sha256, program_id, programdata_address, deployment_slot, elf)
+                 VALUES (?, ?, ?, ?, ?) ON CONFLICT(sha256) DO NOTHING",
+            )
+            .bind(&artifact.sha256)
+            .bind(&artifact.program_id)
+            .bind(&artifact.programdata_address)
+            .bind(artifact.deployment_slot)
+            .bind(&artifact.elf)
+            .execute(&mut *tx)
+            .await?;
+            let stored_elf: Vec<u8> =
+                sqlx::query_scalar("SELECT elf FROM program_artifacts WHERE sha256 = ?")
+                    .bind(&artifact.sha256)
+                    .fetch_one(&mut *tx)
+                    .await?;
+            if format!("{:x}", Sha256::digest(&stored_elf)) != artifact.sha256 {
+                return Err(Error::ReplayMismatch);
+            }
+        }
         let inserted = sqlx::query(
             "INSERT INTO authority_snapshots (id, record, record_sha256, scope_id, observed_slot)
              VALUES (?, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING",
@@ -567,9 +798,10 @@ impl Journal {
         .bind(format!("{:x}", Sha256::digest(raw.as_bytes())))
         .bind(&scope_id)
         .bind(record.snapshot.observation.slot.to_be_bytes().to_vec())
-        .execute(&self.database)
+        .execute(&mut *tx)
         .await?
         .rows_affected();
+        tx.commit().await?;
         if inserted == 0 && self.get(&record.id).await?.as_ref() != Some(&record) {
             return Err(Error::Conflict);
         }
@@ -588,7 +820,41 @@ impl Journal {
         if format!("{:x}", Sha256::digest(raw.as_bytes())) != checksum {
             return Err(Error::ReplayMismatch);
         }
-        let record: Record = serde_json::from_str(&raw)?;
+        let record = if let Ok(compact) = serde_json::from_str::<CompactStoredRecord>(&raw) {
+            let CompactStoredRecord {
+                mut record,
+                program_artifact_refs,
+            } = compact;
+            if program_artifact_refs.is_empty() {
+                return Err(Error::ReplayMismatch);
+            }
+            let offset = UpgradeableLoaderState::size_of_programdata_metadata();
+            for (address_str, expected_sha256) in program_artifact_refs {
+                let address: Pubkey = address_str.parse().map_err(|_| Error::ReplayMismatch)?;
+                let elf: Vec<u8> =
+                    sqlx::query_scalar("SELECT elf FROM program_artifacts WHERE sha256 = ?")
+                        .bind(&expected_sha256)
+                        .fetch_optional(&self.database)
+                        .await?
+                        .ok_or(Error::ReplayMismatch)?;
+                if format!("{:x}", Sha256::digest(&elf)) != expected_sha256 {
+                    return Err(Error::ReplayMismatch);
+                }
+                let (_, account) = record
+                    .snapshot
+                    .accounts
+                    .iter_mut()
+                    .find(|(key, _)| *key == address)
+                    .ok_or(Error::ReplayMismatch)?;
+                if account.data.len() != offset {
+                    return Err(Error::ReplayMismatch);
+                }
+                account.data.extend_from_slice(&elf);
+            }
+            record
+        } else {
+            serde_json::from_str::<Record>(&raw)?
+        };
         if record.id != id
             || record.coverage_complete
             || format!(

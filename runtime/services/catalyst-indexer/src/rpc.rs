@@ -43,20 +43,72 @@ use spl_token_2022_interface::{
     extension::{StateWithExtensions, StateWithExtensionsMut},
     state::Account as TokenAccount,
 };
-use std::{collections::BTreeSet, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::{Arc, LazyLock, RwLock},
+};
+
+/// In-memory cache of verified sBPF executable identities keyed by `(raw_elf_hash, environment_hash)`.
+/// Every call still hashes the observed ELF bytes fresh, so a 1-bit ELF or feature change always misses.
+#[derive(Clone, Default)]
+pub struct ExecutableCache {
+    entries: Arc<RwLock<BTreeMap<(String, String), cataloger::executable::ExecutableIdentity>>>,
+}
+
+impl ExecutableCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.read().map(|map| map.len()).unwrap_or(0)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn clear(&self) {
+        if let Ok(mut guard) = self.entries.write() {
+            guard.clear();
+        }
+    }
+
+    pub fn inspect(
+        &self,
+        elf: &[u8],
+        features: &SVMFeatureSet,
+    ) -> Result<cataloger::executable::ExecutableIdentity, Box<dyn std::error::Error>> {
+        let loader = solana_syscalls::create_program_runtime_environment(
+            features,
+            &SVMTransactionExecutionBudget::new_with_defaults(features.raise_cpi_nesting_limit_to_8),
+            false,
+            false,
+        )?;
+        let env_hash = cataloger::executable::environment_hash(&loader);
+        let raw_elf_hash = format!("sha256:{:x}", Sha256::digest(elf));
+        let key = (raw_elf_hash, env_hash);
+        if let Ok(guard) = self.entries.read()
+            && let Some(cached) = guard.get(&key)
+        {
+            return Ok(cached.clone());
+        }
+        let identity = cataloger::executable::inspect(elf, Arc::clone(&loader))?;
+        if let Ok(mut guard) = self.entries.write() {
+            guard.insert(key, identity.clone());
+        }
+        Ok(identity)
+    }
+}
+
+static GLOBAL_EXECUTABLE_CACHE: LazyLock<ExecutableCache> = LazyLock::new(ExecutableCache::new);
 
 /// Interpret an ELF in the loader environment that a cluster's activated features define.
 pub fn executable_identity(
     elf: &[u8],
     features: &SVMFeatureSet,
 ) -> Result<cataloger::executable::ExecutableIdentity, Box<dyn std::error::Error>> {
-    let loader = solana_syscalls::create_program_runtime_environment(
-        features,
-        &SVMTransactionExecutionBudget::new_with_defaults(features.raise_cpi_nesting_limit_to_8),
-        false,
-        false,
-    )?;
-    cataloger::executable::inspect(elf, Arc::clone(&loader))
+    GLOBAL_EXECUTABLE_CACHE.inspect(elf, features)
 }
 
 #[derive(Serialize)]
@@ -217,7 +269,7 @@ fn clock(accounts: &[(Pubkey, Account)], slot: u64) -> Result<Clock, AdapterErro
 
 pub async fn observe(client: &RpcClient, scope: Scope) -> Result<Snapshot, Error> {
     let keys = scope.accounts()?;
-    observe_keys(client, scope, keys).await
+    observe_keys(client, scope, keys, None).await
 }
 
 /// Observes a scope reading program bytes only for programs the catalog can verify.
@@ -227,13 +279,26 @@ pub async fn observe_catalogued(
     catalog: &Catalog,
 ) -> Result<Snapshot, Error> {
     let keys = scope.accounts_known(catalog)?;
-    observe_keys(client, scope, keys).await
+    observe_keys(client, scope, keys, None).await
+}
+
+/// Observes a catalogued scope while reusing epoch-cached Solana features via `FeatureCache`.
+pub async fn observe_catalogued_cached(
+    client: &RpcClient,
+    journal: &Journal,
+    feature_cache: &crate::features::FeatureCache,
+    scope: Scope,
+    catalog: &Catalog,
+) -> Result<Snapshot, Error> {
+    let keys = scope.accounts_known(catalog)?;
+    observe_keys(client, scope, keys, Some((journal, feature_cache))).await
 }
 
 async fn observe_keys(
     client: &RpcClient,
     scope: Scope,
     keys: Vec<Pubkey>,
+    cache: Option<(&Journal, &crate::features::FeatureCache)>,
 ) -> Result<Snapshot, Error> {
     if !client.commitment().is_finalized() {
         return Err(Error::InvalidObservation("finalized commitment required"));
@@ -283,7 +348,14 @@ async fn observe_keys(
         .collect::<Result<Vec<_>, Error>>()?;
     let clock = clock(&accounts, response.context.slot)
         .map_err(|_| Error::InvalidObservation("invalid bank clock"))?;
-    let features = crate::features::observe(client, clock.slot).await?;
+    let features = match cache {
+        Some((journal, feature_cache)) => {
+            feature_cache
+                .observe_for_epoch(client, journal, &scope.cluster, clock.slot, clock.epoch)
+                .await?
+        }
+        None => crate::features::observe(client, clock.slot).await?,
+    };
     Ok(Snapshot {
         observation: Observation {
             cluster: scope.cluster,
@@ -396,6 +468,13 @@ pub async fn simulate_action(
         return Err(Error::Conflict);
     }
     let (context, token_version) = token.context(snapshot, &record.versions, &record.id)?;
+    match &record.projection {
+        crate::Projection::Compiled { .. } => {}
+        crate::Projection::Incomplete { .. } => return Err(AdapterError::InsufficientEvidence.into()),
+        crate::Projection::Unsupported { .. } | crate::Projection::Invalid { .. } => {
+            return Err(AdapterError::UnsupportedOperation.into());
+        }
+    }
     let action = token.action(snapshot, (&context, &token_version), source, kind)?;
     let payer = token.payer(snapshot, source, &action)?;
     let transaction = action_transaction(kind, &action, payer);
@@ -597,12 +676,113 @@ enum Token {
 }
 
 impl Token {
-    /// The snapshot's single revocable target, which must name `source`.
+    /// Locate the unique revocable target naming `source` inside a single- or multi-target snapshot.
     fn of(targets: &[Target], source: Pubkey) -> Result<Self, Error> {
-        match Self::source(targets)? {
-            (key, token) if key == source => Ok(token),
-            _ => Err(AdapterError::UnsupportedOperation.into()),
+        let mut found = None;
+        for target in targets {
+            let matched = match target {
+                Target::SplDelegate { source: key } if *key == source => Some(Self::Spl),
+                Target::Token2022Delegate { source: key, mint } if *key == source => {
+                    Some(Self::Token2022 { mint: *mint })
+                }
+                Target::Subscription {
+                    delegation,
+                    authority,
+                    source: token_source,
+                    mint,
+                    plan,
+                } if *delegation == source => Some(Self::Subscription {
+                    delegation: *delegation,
+                    authority: *authority,
+                    source: *token_source,
+                    mint: *mint,
+                    plan: *plan,
+                }),
+                _ => None,
+            };
+            if let Some(token) = matched {
+                if found.replace(token).is_some() {
+                    return Err(AdapterError::UnsupportedOperation.into());
+                }
+            }
         }
+        found.ok_or_else(|| AdapterError::UnsupportedOperation.into())
+    }
+
+    /// Derive a single-target scope for `source` from either a single-target or multi-target
+    /// snapshot, preserving exact accounts on single-target snapshots and pulling only `source`'s
+    /// required witness accounts on multi-target wallet snapshots.
+    fn derived_scope(
+        snapshot: &Snapshot,
+        source: Pubkey,
+        min_context_slot: Option<u64>,
+    ) -> Result<Scope, Error> {
+        let target = snapshot
+            .targets
+            .iter()
+            .find(|target| match target {
+                Target::SplDelegate { source: key }
+                | Target::Token2022Delegate { source: key, .. } => *key == source,
+                Target::Subscription { delegation, .. } => *delegation == source,
+            })
+            .cloned()
+            .ok_or(AdapterError::UnsupportedOperation)?;
+        if snapshot.targets.len() == 1 {
+            return Ok(Scope {
+                cluster: snapshot.observation.cluster.clone(),
+                accounts: snapshot.accounts.iter().map(|(key, _)| *key).collect(),
+                targets: snapshot.targets.clone(),
+                min_context_slot,
+            });
+        }
+        let mut witnesses = BTreeSet::new();
+        match &target {
+            Target::SplDelegate { source } => {
+                if let Ok(state) = crate::spl_state(snapshot, *source) {
+                    witnesses.extend(spl::DelegateAdapter.source_requirements(&state).accounts);
+                }
+            }
+            Target::Token2022Delegate { source, mint } => {
+                if let Ok(state) = crate::token2022_state(snapshot, *source, *mint) {
+                    witnesses.extend(token2022::Token2022Adapter.source_requirements(&state).accounts);
+                }
+            }
+            Target::Subscription {
+                delegation,
+                authority,
+                source: token_source,
+                mint,
+                plan,
+            } => {
+                if let Ok(state) = crate::subscription_state(
+                    snapshot,
+                    *delegation,
+                    *authority,
+                    *token_source,
+                    *mint,
+                    *plan,
+                    spl::PROGRAM_VERSION.into(),
+                ) {
+                    witnesses.extend(
+                        subscriptions::DelegationAdapter
+                            .source_requirements(&state)
+                            .accounts,
+                    );
+                }
+                if let Some((_, account)) = snapshot.accounts.iter().find(|(k, _)| k == delegation)
+                    && account.data.len() >= 99
+                    && let Ok(payer) = <[u8; 32]>::try_from(&account.data[67..99])
+                {
+                    witnesses.insert(Pubkey::new_from_array(payer));
+                }
+            }
+        }
+        Ok(Scope {
+            cluster: snapshot.observation.cluster.clone(),
+            accounts: witnesses.into_iter().collect(),
+            targets: vec![target],
+            min_context_slot,
+        })
     }
 
     fn source(targets: &[Target]) -> Result<(Pubkey, Self), Error> {
@@ -1064,17 +1244,8 @@ pub async fn simulate_current(
         }
         Token::of(&snapshot.targets, source)?;
         let catalog = Catalog::new(record.versions).map_err(|_| Error::ReplayMismatch)?;
-        let current = match observe(
-            client,
-            Scope {
-                cluster: snapshot.observation.cluster,
-                accounts: snapshot.accounts.iter().map(|(key, _)| *key).collect(),
-                targets: snapshot.targets,
-                min_context_slot: Some(snapshot.observation.slot),
-            },
-        )
-        .await
-        {
+        let derived = Token::derived_scope(&snapshot, source, Some(snapshot.observation.slot))?;
+        let current = match observe(client, derived).await {
             // A node can answer with a Clock from the bank next to the one it names; read again.
             Err(Error::InvalidObservation("invalid bank clock")) => continue,
             current => current?,
@@ -1138,7 +1309,8 @@ impl Journal {
                     error => error,
                 })?;
         let (source, _) =
-            Token::source(&record.snapshot.targets).map_err(|_| Error::ReplayMismatch)?;
+            Token::source(&observation.snapshot.targets).map_err(|_| Error::ReplayMismatch)?;
+        Token::of(&record.snapshot.targets, source).map_err(|_| Error::ReplayMismatch)?;
         let signed = evidence
             .transaction
             .transaction
@@ -1211,6 +1383,13 @@ fn checked_message(
     }
     let token = Token::of(&snapshot.targets, source)?;
     let (context, token_version) = token.context(snapshot, &record.versions, &record.id)?;
+    match &record.projection {
+        crate::Projection::Compiled { .. } => {}
+        crate::Projection::Incomplete { .. } => return Err(AdapterError::InsufficientEvidence.into()),
+        crate::Projection::Unsupported { .. } | crate::Projection::Invalid { .. } => {
+            return Err(AdapterError::UnsupportedOperation.into());
+        }
+    }
     let action = token.action(snapshot, (&context, &token_version), source, kind)?;
     let payer = token.payer(snapshot, source, &action)?;
     // Earlier revoke receipts contain only Revoke; both historical formats remain exact.
@@ -1265,13 +1444,20 @@ fn applied_changes(
 ) -> Result<Vec<AuthorizationChange>, Error> {
     let snapshot = &record.snapshot;
     let after = &observation.snapshot;
+    let scope_matches = if snapshot.targets.len() == 1 {
+        after.scope_id()? == snapshot.scope_id()?
+    } else {
+        after.observation.cluster == snapshot.observation.cluster
+            && after.targets.len() == 1
+            && snapshot.targets.contains(&after.targets[0])
+    };
     if after.observation.origin != Origin::Finalized
-        || after.scope_id()? != snapshot.scope_id()?
+        || !scope_matches
         || after.observation.slot < transaction_slot
     {
         return Err(Error::InvalidObservation("revoke observation mismatch"));
     }
-    let (source, token) = Token::source(&snapshot.targets)?;
+    let (source, token) = Token::source(&after.targets)?;
     let (context, token_version) = token.context(snapshot, &record.versions, &record.id)?;
     // The later observation is checked against the catalog the action was reviewed with.
     let (after_context, after_version) = token.context(after, &record.versions, &observation.id)?;
@@ -1417,27 +1603,27 @@ pub async fn revalidate_action(
             "provider finalized tip predates review",
         ));
     }
-    let current = observe(
-        client,
-        Scope {
-            cluster: snapshot.observation.cluster.clone(),
-            accounts: snapshot.accounts.iter().map(|(key, _)| *key).collect(),
-            targets: snapshot.targets.clone(),
-            min_context_slot: Some(tip),
-        },
-    )
-    .await?;
+    let derived = Token::derived_scope(snapshot, source, Some(tip))?;
+    let current = observe(client, derived).await?;
     // Only the clock may advance. Account bytes, executable identities and
     // runtime features must remain the same, including parent/plan dependencies.
-    let unchanged = |state: &Snapshot| {
-        state
-            .accounts
-            .iter()
-            .filter(|(key, _)| *key != sysvar::clock::id())
-            .cloned()
-            .collect::<std::collections::BTreeMap<_, _>>()
+    let before_map: BTreeMap<_, _> = snapshot.accounts.iter().cloned().collect();
+    let same_accounts = if snapshot.targets.len() == 1 {
+        let unchanged = |state: &Snapshot| {
+            state
+                .accounts
+                .iter()
+                .filter(|(key, _)| *key != sysvar::clock::id())
+                .cloned()
+                .collect::<BTreeMap<_, _>>()
+        };
+        unchanged(snapshot) == unchanged(&current)
+    } else {
+        current.accounts.iter().all(|(key, after_account)| {
+            *key == sysvar::clock::id() || before_map.get(key) == Some(after_account)
+        })
     };
-    let same_state = unchanged(snapshot) == unchanged(&current)
+    let same_state = same_accounts
         && snapshot.features.as_ref().map(|features| &features.active)
             == current.features.as_ref().map(|features| &features.active);
     // Changed/unsupported observations replace stale journal state as well.
@@ -1450,8 +1636,9 @@ pub async fn revalidate_action(
     // Recompile with the fresh clock: expiry or native action availability may
     // have changed without any token/delegation account bytes changing.
     checked_message(&observation, source, &reviewed, kind, false)?;
+    let check_scope = observation.snapshot.scope_id()?;
     if journal
-        .latest(&snapshot.scope_id()?)
+        .latest(&check_scope)
         .await?
         .is_none_or(|latest| latest.id != observation.id)
     {
@@ -1519,21 +1706,13 @@ pub async fn verify_action(
         .await?;
     let transaction = transaction.ok_or(Error::NotFound)?;
     check_receipt(&transaction, &signed, snapshot.observation.slot)?;
-    let after = observe(
-        client,
-        Scope {
-            cluster: snapshot.observation.cluster.clone(),
-            accounts: snapshot.accounts.iter().map(|(key, _)| *key).collect(),
-            targets: snapshot.targets.clone(),
-            min_context_slot: Some(transaction.slot),
-        },
-    )
-    .await?;
+    let derived = Token::derived_scope(snapshot, source, Some(transaction.slot))?;
+    let after = observe(client, derived).await?;
     // Retain upgrades and incomplete evidence too, so stale grants stop being current.
     let observation = journal.ingest(after, &catalog).await?;
     let changes = applied_changes(&record, &observation, &action, transaction.slot, kind)?;
     if journal
-        .latest(&snapshot.scope_id()?)
+        .latest(&observation.snapshot.scope_id()?)
         .await?
         .is_none_or(|latest| latest.id != observation.id)
     {
