@@ -1106,3 +1106,302 @@ async fn economy_exposure_determinism_degradation_and_usd_threshold_kill_switch_
     .unwrap();
     assert_eq!(persisted.len(), 4);
 }
+
+#[tokio::test]
+async fn coingecko_handles_scientific_notation_null_fields_and_partial_50_mint_batches() {
+    let multi_calls = Arc::new(AtomicUsize::new(0));
+    let simple_calls = Arc::new(AtomicUsize::new(0));
+
+    let mc = multi_calls.clone();
+    let sc = simple_calls.clone();
+    let mock_cg = Router::new()
+        .route(
+            "/onchain/networks/solana/tokens/multi/:addresses",
+            get(move |axum::extract::Path(addresses): axum::extract::Path<String>| {
+                let mc = mc.clone();
+                async move {
+                    mc.fetch_add(1, Ordering::SeqCst);
+                    let mints: Vec<&str> = addresses.split(',').collect();
+                    let mut data = Vec::new();
+                    let mut included = Vec::new();
+                    for m in mints {
+                        if m == "mint_000" {
+                            // Scientific notation price, explicit null market_cap_usd, null top_pools,
+                            // null total_reserve_in_usd, null launchpad_details.
+                            data.push(json!({
+                                "id": format!("solana_{m}"),
+                                "type": "token",
+                                "attributes": {
+                                    "address": m,
+                                    "name": "Micro Cap Meme",
+                                    "symbol": "MICRO",
+                                    "decimals": "6",
+                                    "price_usd": "1.23e-7",
+                                    "fdv_usd": "123000",
+                                    "market_cap_usd": null,
+                                    "total_reserve_in_usd": null,
+                                    "volume_usd": { "h24": "500" },
+                                    "coingecko_coin_id": "",
+                                    "launchpad_details": null
+                                },
+                                "relationships": {
+                                    "top_pools": null
+                                }
+                            }));
+                        } else if m == "mint_001" {
+                            // Second top pool present in included, negative 24h change, graduation_percentage < 100
+                            // without explicit `completed` boolean.
+                            data.push(json!({
+                                "id": format!("solana_{m}"),
+                                "type": "token",
+                                "attributes": {
+                                    "address": m,
+                                    "name": "Curve Token",
+                                    "symbol": "CURVE",
+                                    "decimals": 6,
+                                    "price_usd": "4.5E-6",
+                                    "fdv_usd": "45000",
+                                    "market_cap_usd": null,
+                                    "total_reserve_in_usd": "1200",
+                                    "volume_usd": { "h24": "3000" },
+                                    "launchpad_details": { "graduation_percentage": 62.5 }
+                                },
+                                "relationships": {
+                                    "top_pools": {
+                                        "data": [
+                                            { "id": "solana_missing_pool", "type": "pool" },
+                                            { "id": "solana_second_pool", "type": "pool" }
+                                        ]
+                                    }
+                                }
+                            }));
+                            included.push(json!({
+                                "id": "solana_second_pool",
+                                "type": "pool",
+                                "attributes": {
+                                    "price_change_percentage": { "h24": "-55.5" }
+                                }
+                            }));
+                        } else if let Some(idx) = m.strip_prefix("mint_").and_then(|s| s.parse::<usize>().ok())
+                            && idx < 30
+                        {
+                            data.push(json!({
+                                "id": format!("solana_{m}"),
+                                "type": "token",
+                                "attributes": {
+                                    "address": m,
+                                    "name": format!("Present {idx}"),
+                                    "symbol": format!("T{idx}"),
+                                    "decimals": 6,
+                                    "price_usd": "0.25",
+                                    "fdv_usd": "250000",
+                                    "market_cap_usd": "250000",
+                                    "total_reserve_in_usd": "40000",
+                                    "volume_usd": { "h24": "10000" },
+                                    "launchpad_details": { "completed": true }
+                                },
+                                "relationships": {
+                                    "top_pools": { "data": [] }
+                                }
+                            }));
+                        }
+                        // mint_030..mint_049 omitted from tokens/multi to simulate partial batch response.
+                    }
+                    Json(json!({ "data": data, "included": included }))
+                }
+            }),
+        )
+        .route(
+            "/onchain/simple/networks/solana/token_price/:addresses",
+            get(move |axum::extract::Path(addresses): axum::extract::Path<String>| {
+                let sc = sc.clone();
+                async move {
+                    sc.fetch_add(1, Ordering::SeqCst);
+                    let mut prices = serde_json::Map::new();
+                    let mut mcaps = serde_json::Map::new();
+                    let mut changes = serde_json::Map::new();
+                    let mut reserves = serde_json::Map::new();
+                    for m in addresses.split(',') {
+                        if m == "mint_000" {
+                            // Simulate mcap_fdv_fallback=true returning FDV as market_cap_usd!
+                            prices.insert(m.into(), json!("1.23e-7"));
+                            mcaps.insert(m.into(), json!("123000"));
+                            changes.insert(m.into(), json!("18.2"));
+                        } else if let Some(idx) = m.strip_prefix("mint_").and_then(|s| s.parse::<usize>().ok())
+                            && (30..35).contains(&idx)
+                        {
+                            prices.insert(m.into(), json!("8.5e-8"));
+                            changes.insert(m.into(), json!("75.0"));
+                            reserves.insert(m.into(), json!("2500"));
+                        }
+                        // mint_035..mint_049 omitted completely (unpriced long-tail spam mints).
+                    }
+                    Json(json!({
+                        "data": {
+                            "id": "simple",
+                            "type": "simple_token_price",
+                            "attributes": {
+                                "token_prices": prices,
+                                "market_cap_usd": mcaps,
+                                "h24_price_change_percentage": changes,
+                                "total_reserve_in_usd": reserves
+                            }
+                        }
+                    }))
+                }
+            }),
+        );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, mock_cg).await.unwrap() });
+
+    let journal = Journal::open("sqlite::memory:").await.unwrap();
+    let client = MarketClient::new(MarketConfig {
+        api_key: Some("cg-pro-edge".into()),
+        tier: MarketTier::Pro,
+        base_url: format!("http://{addr}"),
+        cache_ttl_s: 30,
+        timeout_s: 5,
+    });
+
+    // Full 50-mint Pro batch with partial responses (30 in multi, 5 in simple fallback, 15 omitted).
+    let mints: Vec<String> = (0..50).map(|i| format!("mint_{i:03}")).collect();
+    let live = client.fetch_tokens(&journal, &mints).await;
+    assert_eq!(live.status, "live");
+    assert_eq!(multi_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(simple_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(live.tokens.len(), 50);
+
+    // mint_000: scientific notation parsed, string decimals parsed, empty coingecko_coin_id -> None,
+    // and market_cap_usd stayed None despite simple_price mcap_fdv_fallback=true!
+    let m0 = &live.tokens["mint_000"];
+    assert!((m0.price_usd.unwrap() - 1.23e-7).abs() < 1e-12);
+    assert_eq!(m0.decimals, Some(6));
+    assert_eq!(m0.coingecko_coin_id, None);
+    assert_eq!(m0.market_cap_usd, None);
+    assert_eq!(m0.total_reserve_usd, None);
+    assert_eq!(m0.launchpad_graduated, None);
+    assert_eq!(m0.price_change_24h_pct, Some(18.2));
+
+    // mint_001: second top pool picked up (-55.5%), graduation_percentage=62.5 => Some(false).
+    let m1 = &live.tokens["mint_001"];
+    assert!((m1.price_usd.unwrap() - 4.5e-6).abs() < 1e-12);
+    assert_eq!(m1.price_change_24h_pct, Some(-55.5));
+    assert_eq!(m1.launchpad_graduated, Some(false));
+
+    // mint_030..mint_034: recovered via simple fallback with scientific notation.
+    for idx in 30..35 {
+        let key = format!("mint_{idx:03}");
+        assert!((live.tokens[&key].price_usd.unwrap() - 8.5e-8).abs() < 1e-12);
+    }
+
+    // mint_035..mint_049: omitted from both endpoints, negative-cached with price_usd: None.
+    for idx in 35..50 {
+        let key = format!("mint_{idx:03}");
+        assert_eq!(live.tokens[&key].price_usd, None);
+        assert_eq!(live.tokens[&key].source, "coingecko:unpriced");
+    }
+
+    // Warm retry hits cache for all 50 mints (including negative-cached mints) with 0 upstream calls.
+    let cached = client.fetch_tokens(&journal, &mints).await;
+    assert_eq!(cached.status, "cached");
+    assert_eq!(multi_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(simple_calls.load(Ordering::SeqCst), 1);
+
+    // Verify sub-cent exposure preservation and unverified_market_cap flag through enrich_inspection.
+    let owner = Pubkey::new_unique();
+    let delegate = Pubkey::new_unique();
+    let src = Pubkey::new_unique();
+    let mut inspection = WalletInspection {
+        state_version: Some("sha256:subcent".into()),
+        scope_id: Some("sha256:scope".into()),
+        state_versions: vec!["sha256:subcent".into()],
+        cluster: MAINNET_CLUSTER.into(),
+        slot: SLOT,
+        unix_timestamp: TIMESTAMP,
+        coverage: catalyst_indexer::rpc::InspectionCoverage {
+            protocols_checked: vec!["spl-token".into()],
+            complete: true,
+            scopes_observed: 1,
+            targets_discovered: 1,
+            targets_verified: 1,
+            targets_unverified: 0,
+            unread_accounts: 0,
+        },
+        runtime_warnings: Vec::new(),
+        authorizations: vec![catalyst_indexer::rpc::InspectedAuthorization {
+            state_version: "sha256:subcent".into(),
+            scope_id: "sha256:scope".into(),
+            authorization: arm::Authorization {
+                schema_version: arm::SCHEMA_VERSION.into(),
+                id: format!("spl-token:{src}:delegate"),
+                principal: arm::Principal::Identity(delegate.to_string()),
+                subject: arm::Subject::Identity(owner.to_string()),
+                resource: arm::Resource {
+                    namespace: "solana:token-account".into(),
+                    id: src.to_string(),
+                },
+                capability: arm::Capability::Spend,
+                authority_kind: arm::AuthorityKind::Direct,
+                constraints: arm::ConstraintExpr::Constraint(arm::Constraint::AmountAtMost {
+                    asset: arm::Resource {
+                        namespace: "solana:mint".into(),
+                        id: "mint_000".into(),
+                    },
+                    amount: 10_000_000_000, // 10,000 UI units @ 6 decimals -> $0.00123 nominal
+                }),
+                usage: arm::UsageSemantics::Cumulative {
+                    remaining: Some(10_000_000_000),
+                },
+                lifecycle: arm::Lifecycle::Active {
+                    valid_from: None,
+                    valid_until: None,
+                },
+                delegability: arm::Delegability::None,
+                enforcement: arm::Enforcement::Native,
+                observability: arm::Observability::Exact,
+                evidence: arm::EvidenceBundle {
+                    references: vec![format!("solana:account:{src}")],
+                    observed_at: format!("slot:{SLOT}"),
+                },
+                native_context: arm::NativeContext {
+                    protocol: "spl-token".into(),
+                    deployment: spl_token_interface::id().to_string(),
+                    program_version: "sha256:test".into(),
+                    adapter_version: SDK_REVISION.into(),
+                },
+            },
+            plain_summary: "Delegate can spend up to 10,000 MICRO.".into(),
+            allowance_label: "Up to 10,000".into(),
+            status_label: catalyst_indexer::summary::StatusLabel {
+                label: "In force".into(),
+                reason: None,
+            },
+            exposure: Some("All 10,000 here now".into()),
+            revocable: true,
+            program_identity: None,
+            market: None,
+        }],
+        unverified: Vec::new(),
+        stake_postures: Vec::new(),
+        market_status: String::new(),
+        economy_summary: None,
+    };
+    let mut source_balances = BTreeMap::new();
+    source_balances.insert(
+        src.to_string(),
+        (10_000_000_000_u64, Some(6_u8), Some("mint_000".into())),
+    );
+    client
+        .enrich_inspection(&journal, &mut inspection, &source_balances)
+        .await;
+    assert_eq!(inspection.market_status, "cached");
+    let m_exp = inspection.authorizations[0].market.as_ref().unwrap();
+    assert!((m_exp.nominal_usd_at_risk.unwrap() - 0.00123).abs() < 1e-9);
+    assert_eq!(m_exp.realizable_drain_usd, None);
+    assert!(m_exp.market_risk_flags.contains(&"unverified_market_cap".to_owned()));
+    assert!(inspection.authorizations[0].plain_summary.contains("$0.0012"));
+    let econ = inspection.economy_summary.as_ref().unwrap();
+    assert!((econ.total_nominal_usd_at_risk - 0.00123).abs() < 1e-9);
+}

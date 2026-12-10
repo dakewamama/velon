@@ -562,33 +562,26 @@ impl MarketClient {
         let Some(attrs) = body.pointer("/data/attributes") else {
             return Ok(None);
         };
-        let gt_score = parse_opt_f64(attrs.get("gt_score"));
-        let launchpad_graduated = attrs
-            .pointer("/launchpad_details/completed")
-            .and_then(Value::as_bool);
+        let gt_score = parse_opt_non_negative_f64(attrs.get("gt_score"));
+        let launchpad_graduated = parse_launchpad_graduated(attrs.get("launchpad_details"));
         let info = TokenInfoAnalytics {
             mint: mint.to_owned(),
-            symbol: attrs.get("symbol").and_then(Value::as_str).map(ToOwned::to_owned),
-            name: attrs.get("name").and_then(Value::as_str).map(ToOwned::to_owned),
-            coingecko_coin_id: attrs
-                .get("coingecko_coin_id")
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned),
+            symbol: parse_opt_non_empty_str(attrs.get("symbol")),
+            name: parse_opt_non_empty_str(attrs.get("name")),
+            coingecko_coin_id: parse_opt_non_empty_str(attrs.get("coingecko_coin_id")),
             gt_score,
             gt_verified: attrs.get("gt_verified").and_then(Value::as_bool),
-            holders_count: attrs.pointer("/holders/count").and_then(Value::as_u64),
-            mint_authority: attrs
-                .get("mint_authority")
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned),
-            freeze_authority: attrs
-                .get("freeze_authority")
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned),
-            is_honeypot: attrs.get("is_honeypot").map(|v| match v {
-                Value::Bool(b) => b.to_string(),
-                Value::String(s) => s.clone(),
-                other => other.to_string(),
+            holders_count: parse_opt_u64(attrs.pointer("/holders/count")),
+            mint_authority: parse_opt_non_empty_str(attrs.get("mint_authority")),
+            freeze_authority: parse_opt_non_empty_str(attrs.get("freeze_authority")),
+            is_honeypot: attrs.get("is_honeypot").and_then(|v| match v {
+                Value::Null => None,
+                Value::Bool(b) => Some(b.to_string()),
+                Value::String(s) => {
+                    let trimmed = s.trim();
+                    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+                }
+                other => Some(other.to_string()),
             }),
             launchpad_graduated,
         };
@@ -935,10 +928,14 @@ fn units_to_ui(raw: u64, decimals: u8) -> f64 {
 }
 
 fn round_usd(value: f64) -> f64 {
-    if !value.is_finite() {
+    if !value.is_finite() || value <= 0.0 {
         return 0.0;
     }
-    (value * 100.0).round() / 100.0
+    if value < 0.01 {
+        (value * 1_000_000.0).round() / 1_000_000.0
+    } else {
+        (value * 100.0).round() / 100.0
+    }
 }
 
 fn unix_now() -> i64 {
@@ -951,9 +948,44 @@ fn unix_now() -> i64 {
 fn parse_opt_f64(value: Option<&Value>) -> Option<f64> {
     match value? {
         Value::Number(n) => n.as_f64().filter(|v| v.is_finite()),
-        Value::String(s) => s.trim().parse::<f64>().ok().filter(|v| v.is_finite()),
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            trimmed.parse::<f64>().ok().filter(|v| v.is_finite())
+        }
         _ => None,
     }
+}
+
+fn parse_opt_non_negative_f64(value: Option<&Value>) -> Option<f64> {
+    parse_opt_f64(value).filter(|v| *v >= 0.0)
+}
+
+fn parse_opt_non_empty_str(value: Option<&Value>) -> Option<String> {
+    let trimmed = value?.as_str()?.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+fn parse_opt_u64(value: Option<&Value>) -> Option<u64> {
+    match value? {
+        Value::Number(n) => n.as_u64(),
+        Value::String(s) => s.trim().parse::<u64>().ok(),
+        _ => None,
+    }
+}
+
+fn parse_opt_u8(value: Option<&Value>) -> Option<u8> {
+    parse_opt_u64(value).and_then(|d| u8::try_from(d).ok())
+}
+
+fn parse_launchpad_graduated(details: Option<&Value>) -> Option<bool> {
+    let obj = details?.as_object()?;
+    if let Some(completed) = obj.get("completed").and_then(Value::as_bool) {
+        return Some(completed);
+    }
+    parse_opt_non_negative_f64(obj.get("graduation_percentage")).map(|pct| pct >= 100.0)
 }
 
 fn parse_tokens_multi_response(
@@ -965,11 +997,11 @@ fn parse_tokens_multi_response(
     let mut pool_h24_change: HashMap<String, f64> = HashMap::new();
     if let Some(included) = body.get("included").and_then(Value::as_array) {
         for item in included {
-            if let Some(id) = item.get("id").and_then(Value::as_str)
+            if let Some(id) = parse_opt_non_empty_str(item.get("id"))
                 && let Some(pct) =
                     parse_opt_f64(item.pointer("/attributes/price_change_percentage/h24"))
             {
-                pool_h24_change.insert(id.to_owned(), pct);
+                pool_h24_change.insert(id, pct);
             }
         }
     }
@@ -981,51 +1013,41 @@ fn parse_tokens_multi_response(
         let Some(attrs) = item.get("attributes") else {
             continue;
         };
-        let Some(mint) = attrs
-            .get("address")
-            .and_then(Value::as_str)
-            .map(ToOwned::to_owned)
-        else {
+        let Some(mint) = parse_opt_non_empty_str(attrs.get("address")) else {
             continue;
         };
-        let top_pool_id = item
-            .pointer("/relationships/top_pools/data/0/id")
-            .and_then(Value::as_str);
-        let price_change_24h_pct = top_pool_id.and_then(|id| pool_h24_change.get(id).copied());
+        // Inspect every pool entry under `relationships.top_pools.data` rather than assuming index 0
+        // exists or is present in `included`, tolerating null or empty `top_pools`.
+        let price_change_24h_pct = item
+            .pointer("/relationships/top_pools/data")
+            .and_then(Value::as_array)
+            .and_then(|pools| {
+                pools.iter().find_map(|p| {
+                    p.get("id")
+                        .and_then(Value::as_str)
+                        .and_then(|id| pool_h24_change.get(id).copied())
+                })
+            });
 
-        let decimals = attrs
-            .get("decimals")
-            .and_then(Value::as_u64)
-            .and_then(|d| u8::try_from(d).ok());
-        let launchpad_graduated = attrs
-            .pointer("/launchpad_details/completed")
-            .and_then(Value::as_bool);
+        let decimals = parse_opt_u8(attrs.get("decimals"));
+        let launchpad_graduated = parse_launchpad_graduated(attrs.get("launchpad_details"));
 
         out.insert(
             mint.clone(),
             TokenMarketData {
                 mint,
-                symbol: attrs
-                    .get("symbol")
-                    .and_then(Value::as_str)
-                    .map(ToOwned::to_owned),
-                name: attrs
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .map(ToOwned::to_owned),
+                symbol: parse_opt_non_empty_str(attrs.get("symbol")),
+                name: parse_opt_non_empty_str(attrs.get("name")),
                 decimals,
-                price_usd: parse_opt_f64(attrs.get("price_usd")),
-                fdv_usd: parse_opt_f64(attrs.get("fdv_usd")),
-                market_cap_usd: parse_opt_f64(attrs.get("market_cap_usd")),
-                total_reserve_usd: parse_opt_f64(attrs.get("total_reserve_in_usd")),
-                volume_24h_usd: parse_opt_f64(attrs.pointer("/volume_usd/h24")),
+                price_usd: parse_opt_non_negative_f64(attrs.get("price_usd")),
+                fdv_usd: parse_opt_non_negative_f64(attrs.get("fdv_usd")),
+                market_cap_usd: parse_opt_non_negative_f64(attrs.get("market_cap_usd")),
+                total_reserve_usd: parse_opt_non_negative_f64(attrs.get("total_reserve_in_usd")),
+                volume_24h_usd: parse_opt_non_negative_f64(attrs.pointer("/volume_usd/h24")),
                 price_change_24h_pct,
-                coingecko_coin_id: attrs
-                    .get("coingecko_coin_id")
-                    .and_then(Value::as_str)
-                    .map(ToOwned::to_owned),
+                coingecko_coin_id: parse_opt_non_empty_str(attrs.get("coingecko_coin_id")),
                 launchpad_graduated,
-                gt_score: parse_opt_f64(attrs.get("gt_score")),
+                gt_score: parse_opt_non_negative_f64(attrs.get("gt_score")),
                 source: "coingecko:tokens_multi".into(),
                 fetched_at: now,
             },
@@ -1061,51 +1083,60 @@ fn parse_simple_token_price_response(
         } else {
             raw_key.clone()
         };
-        let price = parse_opt_f64(Some(price_val));
-        let mcap = mcaps.and_then(|m| parse_opt_f64(m.get(raw_key)));
-        let vol = vols.and_then(|m| parse_opt_f64(m.get(raw_key)));
+        let price = parse_opt_non_negative_f64(Some(price_val));
+        let mcap = mcaps.and_then(|m| parse_opt_non_negative_f64(m.get(raw_key)));
+        let vol = vols.and_then(|m| parse_opt_non_negative_f64(m.get(raw_key)));
         let chg = changes.and_then(|m| parse_opt_f64(m.get(raw_key)));
-        let res = reserves.and_then(|m| parse_opt_f64(m.get(raw_key)));
+        let res = reserves.and_then(|m| parse_opt_non_negative_f64(m.get(raw_key)));
 
-        out.entry(mint.clone())
-            .and_modify(|existing| {
-                if existing.price_usd.is_none() {
-                    existing.price_usd = price;
+        if let Some(existing) = out.get_mut(&mint) {
+            if existing.price_usd.is_none() {
+                existing.price_usd = price;
+            }
+            // When `tokens/multi` explicitly returned `market_cap_usd: null`, keep it `None` so
+            // `mcap_fdv_fallback=true` does not erase the `unverified_market_cap` risk flag.
+            if existing.source == "coingecko:tokens_multi" {
+                if existing.fdv_usd.is_none() {
+                    existing.fdv_usd = mcap;
                 }
-                if existing.market_cap_usd.is_none() {
-                    existing.market_cap_usd = mcap;
-                }
-                if existing.volume_24h_usd.is_none() {
-                    existing.volume_24h_usd = vol;
-                }
-                if existing.price_change_24h_pct.is_none() {
-                    existing.price_change_24h_pct = chg;
-                }
-                if existing.total_reserve_usd.is_none() {
-                    existing.total_reserve_usd = res;
-                }
-            })
-            .or_insert_with(|| TokenMarketData {
-                mint,
-                symbol: None,
-                name: None,
-                decimals: None,
-                price_usd: price,
-                fdv_usd: None,
-                market_cap_usd: mcap,
-                total_reserve_usd: res,
-                volume_24h_usd: vol,
-                price_change_24h_pct: chg,
-                coingecko_coin_id: None,
-                launchpad_graduated: None,
-                gt_score: None,
-                source: if prefixed_network {
-                    "coingecko:simple_multi".into()
-                } else {
-                    "coingecko:simple_solana".into()
+            } else if existing.market_cap_usd.is_none() {
+                existing.market_cap_usd = mcap;
+            }
+            if existing.volume_24h_usd.is_none() {
+                existing.volume_24h_usd = vol;
+            }
+            if existing.price_change_24h_pct.is_none() {
+                existing.price_change_24h_pct = chg;
+            }
+            if existing.total_reserve_usd.is_none() {
+                existing.total_reserve_usd = res;
+            }
+        } else if price.is_some() {
+            out.insert(
+                mint.clone(),
+                TokenMarketData {
+                    mint,
+                    symbol: None,
+                    name: None,
+                    decimals: None,
+                    price_usd: price,
+                    fdv_usd: None,
+                    market_cap_usd: mcap,
+                    total_reserve_usd: res,
+                    volume_24h_usd: vol,
+                    price_change_24h_pct: chg,
+                    coingecko_coin_id: None,
+                    launchpad_graduated: None,
+                    gt_score: None,
+                    source: if prefixed_network {
+                        "coingecko:simple_multi".into()
+                    } else {
+                        "coingecko:simple_solana".into()
+                    },
+                    fetched_at: now,
                 },
-                fetched_at: now,
-            });
+            );
+        }
     }
 }
 
@@ -1117,7 +1148,7 @@ fn parse_native_sol_simple_price(
     let Some(sol) = body.get("solana") else {
         return;
     };
-    let Some(price) = parse_opt_f64(sol.get("usd")) else {
+    let Some(price) = parse_opt_non_negative_f64(sol.get("usd")) else {
         return;
     };
     out.insert(
@@ -1129,9 +1160,9 @@ fn parse_native_sol_simple_price(
             decimals: Some(9),
             price_usd: Some(price),
             fdv_usd: None,
-            market_cap_usd: parse_opt_f64(sol.get("usd_market_cap")),
+            market_cap_usd: parse_opt_non_negative_f64(sol.get("usd_market_cap")),
             total_reserve_usd: None,
-            volume_24h_usd: parse_opt_f64(sol.get("usd_24h_vol")),
+            volume_24h_usd: parse_opt_non_negative_f64(sol.get("usd_24h_vol")),
             price_change_24h_pct: parse_opt_f64(sol.get("usd_24h_change")),
             coingecko_coin_id: Some("solana".into()),
             launchpad_graduated: None,
