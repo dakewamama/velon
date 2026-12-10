@@ -123,7 +123,9 @@ fn decode(state: &State) -> Result<SpendingLimit, Error> {
 }
 
 /// Reads the whole multisig as the program does and binds it to the limit's parent address.
-fn config_authority(state: &State, parent: Pubkey) -> Result<Pubkey, Error> {
+/// Returns `Ok(None)` for autonomous multisigs (`config_authority == Pubkey::default()`), which
+/// change limits by member threshold vote rather than a single config authority signer.
+fn config_authority(state: &State, parent: Pubkey) -> Result<Option<Pubkey>, Error> {
     let mut reader = owned(&state.multisig, MULTISIG)?;
     let create_key = reader.key()?;
     let authority = reader.key()?;
@@ -147,11 +149,10 @@ fn config_authority(state: &State, parent: Pubkey) -> Result<Pubkey, Error> {
     {
         return Err(Error::InvalidState("multisig".into()));
     }
-    // Autonomous multisigs change limits by member vote; a threshold is not one signer.
     if authority == Pubkey::default() {
-        return Err(Error::UnsupportedOperation);
+        return Ok(None);
     }
-    Ok(authority)
+    Ok(Some(authority))
 }
 
 fn any_of(keys: &[Pubkey]) -> Principal {
@@ -174,7 +175,8 @@ fn account(key: Pubkey) -> Resource {
 
 fn remove(state: &State) -> Result<Instruction, Error> {
     let limit = decode(state)?;
-    let authority = config_authority(state, limit.multisig)?;
+    // Autonomous multisigs change limits by member vote; single-signer removal is unsupported.
+    let authority = config_authority(state, limit.multisig)?.ok_or(Error::UnsupportedOperation)?;
     let mut data = REMOVE_SPENDING_LIMIT.to_vec();
     data.push(0);
     Ok(Instruction {
@@ -275,17 +277,20 @@ impl Adapter for SpendingLimitAdapter {
             evidence: context.evidence.clone(),
             native_context: context.native.clone(),
         };
-        let control = Authorization {
-            id: format!("{PROGRAM_ID}:{}:spending-limit:revoke", state.address),
-            principal: Principal::Identity(authority.to_string()),
-            resource: account(state.address),
-            capability: Capability::RevokeAuthority,
-            constraints: ConstraintExpr::True,
-            usage: UsageSemantics::Unlimited,
-            authority_kind: AuthorityKind::Administrative,
-            ..spend.clone()
-        };
-        Ok(vec![spend, control])
+        let mut authorizations = vec![spend.clone()];
+        if let Some(authority) = authority {
+            authorizations.push(Authorization {
+                id: format!("{PROGRAM_ID}:{}:spending-limit:revoke", state.address),
+                principal: Principal::Identity(authority.to_string()),
+                resource: account(state.address),
+                capability: Capability::RevokeAuthority,
+                constraints: ConstraintExpr::True,
+                usage: UsageSemantics::Unlimited,
+                authority_kind: AuthorityKind::Administrative,
+                ..spend
+            });
+        }
+        Ok(authorizations)
     }
 
     fn diff_transaction(

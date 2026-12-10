@@ -28,7 +28,10 @@ const origin = process.env.PUBLIC_DEMO_ORIGIN;
 if (!origin || new URL(origin).protocol !== "https:") throw new Error("PUBLIC_DEMO_ORIGIN must be HTTPS.");
 const port = Number(process.env.GATEWAY_PORT ?? 3402);
 const appUrl = process.env.GATEWAY_APP ?? "http://127.0.0.1:3400";
+const runtimeUrl = process.env.GATEWAY_RUNTIME ?? "http://127.0.0.1:3401";
 const rpcUrl = process.env.RPC_URL ?? "http://127.0.0.1:19099";
+const RETAIL_BODY_LIMIT = 4096;
+const V1_BODY_LIMIT = 262144;
 const token = process.env.GATEWAY_TOKEN ? Buffer.from(`Bearer ${process.env.GATEWAY_TOKEN}`) : undefined;
 function authorized(request: Request) {
   if (!token) return true;
@@ -131,10 +134,13 @@ let active = 0;
 Bun.serve({
   hostname: "0.0.0.0",
   port,
-  maxRequestBodySize: 4096,
+  maxRequestBodySize: V1_BODY_LIMIT,
   idleTimeout: 60,
   async fetch(request) {
     const path = new URL(request.url).pathname;
+    if (path.startsWith("/v1/")) {
+      return handleV1(request);
+    }
     const group =
       path === "/healthz"
         ? "health"
@@ -189,6 +195,48 @@ Bun.serve({
   },
 });
 
+async function handleV1(request: Request): Promise<Response> {
+  const url = new URL(request.url);
+  const headers = new Headers({ "Cache-Control": "no-store" });
+  // Never fail open on /v1/*: require an explicit Bearer token forwarded to the Rust runtime,
+  // bypassing retail concurrency, 4 KB body, X-Velon-Release, and GATEWAY_TOKEN locks.
+  const auth = request.headers.get("Authorization") ?? "";
+  if (!auth.startsWith("Bearer ") || auth.length <= 7) {
+    return Response.json({ error: "Authorization Bearer token required" }, { status: 401, headers });
+  }
+  const forward = new Headers();
+  forward.set("Authorization", auth);
+  const contentType = request.headers.get("Content-Type");
+  if (contentType) forward.set("Content-Type", contentType);
+  try {
+    const body = request.method === "GET" || request.method === "HEAD" ? undefined : await request.arrayBuffer();
+    if (body && body.byteLength > V1_BODY_LIMIT) {
+      return Response.json({ error: "Request body too large" }, { status: 413, headers });
+    }
+    const target = new URL(url.pathname + url.search, runtimeUrl);
+    const response = await fetch(target, {
+      method: request.method,
+      headers: forward,
+      body,
+      redirect: "error",
+      signal: AbortSignal.any([request.signal, AbortSignal.timeout(45000)]),
+    });
+    for (const key of [
+      "Content-Type",
+      "Allow",
+      "X-RateLimit-Limit",
+      "X-RateLimit-Remaining",
+      "Retry-After",
+    ]) {
+      const value = response.headers.get(key);
+      if (value) headers.set(key, value);
+    }
+    return new Response(response.body, { status: response.status, headers });
+  } catch {
+    return Response.json({ error: "Runtime unavailable" }, { status: 502, headers });
+  }
+}
+
 async function handle(request: Request): Promise<Response> {
   const url = new URL(request.url);
   const rpc = url.pathname === "/rpc" && !url.search;
@@ -225,6 +273,9 @@ async function handle(request: Request): Promise<Response> {
       if (value) forward.set(key, value);
     }
     const body = request.method === "GET" || request.method === "HEAD" ? undefined : await request.text();
+    if (body !== undefined && Buffer.byteLength(body, "utf8") > RETAIL_BODY_LIMIT) {
+      return new Response("Payload too large", { status: 413, headers });
+    }
     let forwarded = body;
     if (rpc) {
       if (request.method !== "POST") return new Response("POST required", { status: 405, headers });

@@ -77,7 +77,14 @@ if (identity.sdk_revision !== CATALOGER_REVISION)
   throw new Error("Native runtime revision does not match CATALOGER_REVISION.");
 const mainnet = process.env.LIVE_NETWORK === "mainnet";
 if (mainnet && !process.env.RPC_URL) throw new Error("Mainnet mode requires RPC_URL.");
-const env = {
+const runtimePort = Number(process.env.RUNTIME_PORT ?? 8890);
+const runtimeUrl = `http://127.0.0.1:${runtimePort}`;
+const internalApiKey = process.env.VELON_INTERNAL_API_KEY;
+const v1Headers = (): Record<string, string> => ({
+  "Content-Type": "application/json",
+  ...(internalApiKey ? { Authorization: `Bearer ${internalApiKey}` } : {}),
+});
+const env: Record<string, string | undefined> = {
   ...process.env,
   DATABASE_URL: process.env.DATABASE_URL ?? `sqlite://${dataDir}/observations-${CATALOGER_REVISION}.db`,
 };
@@ -189,6 +196,7 @@ if (process.env.RPC_URL) {
     );
   if (!verified)
     throw new Error(`LIVE_CATALOG has no SPL Token deployment with runtime evidence for cluster ${cluster}.`);
+  env.LIVE_CATALOG = catalog;
   const elsewhere = otherConsoles(process.env.PUBLIC_NETWORKS, network);
   control = {
     rpcUrl: rpcUrl.href,
@@ -307,29 +315,30 @@ if (process.env.RPC_URL) {
           }
         }
       }
-      const scope = `${dataDir}/scope-${crypto.randomUUID()}.json`;
-      await Bun.write(
-        scope,
-        JSON.stringify({
-          cluster,
-          accounts: [...new Set(witnesses)].map(bytes),
-          targets,
-          min_context_slot: null,
-        }),
-      );
+      const scopePayload = JSON.stringify({
+        cluster,
+        accounts: [...new Set(witnesses)].map(bytes),
+        targets,
+        min_context_slot: null,
+      });
       // A load-balanced provider occasionally answers from mismatched banks; the collector refuses
-      // that, so ask again after a short pause. Each answer is still checked exactly.
+      // that, so ask again after a short pause. Runs in-process over HTTP (zero CLI spawn).
       let record: string | undefined;
-      try {
-        for (let attempt = 0; record === undefined; attempt++) {
-          if (attempt) await Bun.sleep(300 * attempt);
-          record = await run([binary, "observe", catalog, scope]).catch((error) => {
-            if (attempt === 5) throw error;
-            return undefined;
+      for (let attempt = 0; record === undefined; attempt++) {
+        if (attempt) await Bun.sleep(300 * attempt);
+        try {
+          const reply = await fetch(`${runtimeUrl}/v1/observe`, {
+            method: "POST",
+            headers: v1Headers(),
+            body: scopePayload,
+            signal: AbortSignal.timeout(45000),
           });
+          if (!reply.ok) throw new Error(`observe failed (${reply.status})`);
+          record = await reply.text();
+        } catch (error) {
+          if (attempt === 5) throw error;
+          record = undefined;
         }
-      } finally {
-        await unlink(scope);
       }
       // The runtime answers with the record's id, scope and targets, none a 64-bit number. The
       // view below reads the scope's latest record and refuses an ambiguous one itself.
@@ -559,31 +568,91 @@ if (process.env.RPC_URL) {
   };
   const owned: Live["owned"] = async (owner) => {
     try {
-      const [{ entries, skipped }, subscriptions] = await Promise.all([
-        tokenAccounts(owner),
-        subscriptionsOf(owner).catch(() => undefined),
-      ]);
-      const accounts = entries
-        .filter((entry) => entry.delegate !== null)
-        .map(({ program, source, owner, delegate, mint, delegated, ui, decimals, extensions }) => ({
-          program,
+      // Dogfood the exact same POST /v1/wallets/:address/inspect route exposed to external B2B callers.
+      const reply = await fetch(`${runtimeUrl}/v1/wallets/${encodeURIComponent(owner)}/inspect`, {
+        method: "POST",
+        headers: v1Headers(),
+        body: JSON.stringify({ protocols: ["spl-token", "token-2022", "subscriptions"] }),
+        signal: AbortSignal.timeout(45000),
+      });
+      if (!reply.ok) throw new Error(`inspect failed (${reply.status})`);
+      const inspection = object(readJson(await reply.text()));
+      const seenSources = new Set<string>();
+      const accounts: Json[] = [];
+      for (const item of array(inspection.authorizations)) {
+        const entry = object(item);
+        const auth = object(entry.authorization);
+        const protocol = text(object(auth.native_context).protocol);
+        const resource = object(auth.resource);
+        const source =
+          protocol === "subscriptions"
+            ? (text(auth.id).split(":")[1] ?? text(resource.id))
+            : text(resource.id);
+        if (seenSources.has(source)) continue;
+        seenSources.add(source);
+        const principal = object(auth.principal);
+        const delegate =
+          principal.kind === "identity" ? text(principal.value) : null;
+        const constraints = object(auth.constraints);
+        let mint = NONE_MINT;
+        let amount = "0";
+        const leaves =
+          constraints.kind === "all" ? array(constraints.value).map(object) : [constraints];
+        for (const leaf of leaves) {
+          if (leaf.kind === "constraint") {
+            const c = object(leaf.value);
+            if (c.kind === "amount_at_most") {
+              mint = text(object(c.asset).id);
+              amount = String(integer(c.amount));
+            }
+          }
+        }
+        if (mint === NONE_MINT && resource.namespace === "solana:mint-token-accounts") {
+          mint = text(resource.id);
+        }
+        accounts.push({
+          program: protocol,
           source,
           owner,
           delegate,
           mint,
-          amount: delegated,
-          ui,
-          decimals,
-          extensions,
-        }));
-      // Accounts the RPC could not describe are counted, and a Subscriptions listing that failed is
-      // said, so the console never calls the wallet clear.
+          amount,
+          ui: text(entry.allowance_label),
+          decimals: null,
+          extensions: [],
+        });
+      }
+      for (const item of array(inspection.unverified)) {
+        const entry = object(item);
+        const source = text(entry.source);
+        if (seenSources.has(source)) continue;
+        seenSources.add(source);
+        const amount = typeof entry.delegated_amount === "string" ? entry.delegated_amount : "0";
+        const dec = typeof entry.decimals === "number" || typeof entry.decimals === "bigint"
+          ? Number(entry.decimals)
+          : undefined;
+        accounts.push({
+          program: text(entry.protocol),
+          source,
+          owner,
+          delegate: typeof entry.delegate === "string" ? entry.delegate : null,
+          mint: typeof entry.mint === "string" ? entry.mint : NONE_MINT,
+          amount,
+          ui: dec === undefined ? amount : decimal(BigInt(amount), dec),
+          decimals: dec ?? null,
+          extensions: [],
+        });
+      }
+      const coverage = object(inspection.coverage);
+      const unread = Number(integer(coverage.unread_accounts));
       return Response.json(
         {
-          accounts: [...accounts, ...(subscriptions?.entries ?? [])],
-          skipped,
-          subscriptionsUnread: !subscriptions || subscriptions.unread > 0,
-          subscriptionsSkipped: subscriptions?.unread ?? null,
+          accounts,
+          skipped: unread,
+          subscriptionsUnread: unread > 0,
+          subscriptionsSkipped: unread,
+          stateVersion: inspection.state_version ?? null,
+          runtimeWarnings: inspection.runtime_warnings ?? [],
         },
         { headers: { "Cache-Control": "no-store" } },
       );
@@ -1219,8 +1288,6 @@ function publicFeed(endpoint: string): () => Response {
 if (process.env.DEVNET_RPC_URL) live = { ...live, devnet: publicFeed(process.env.DEVNET_RPC_URL) };
 if (process.env.MAINNET_RPC_URL) live = { ...live, mainnet: publicFeed(process.env.MAINNET_RPC_URL) };
 
-const runtimePort = Number(process.env.RUNTIME_PORT ?? 8890);
-const runtimeUrl = `http://127.0.0.1:${runtimePort}`;
 const runtime = Bun.spawn([binary, "serve", `127.0.0.1:${runtimePort}`], {
   env,
   stdout: "inherit",

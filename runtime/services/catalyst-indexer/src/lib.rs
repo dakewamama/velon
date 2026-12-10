@@ -9,7 +9,7 @@ use axum::{
     routing::get,
 };
 use cataloger::{Catalog, ProgramVersion};
-use catalyst_sdk::{self as sdk, Adapter, Context, spl, subscriptions, token2022};
+use catalyst_sdk::{self as sdk, Adapter, Context, spl, squads, subscriptions, token2022};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use solana_account::Account;
@@ -33,7 +33,9 @@ pub mod extractor;
 pub mod features;
 pub mod history;
 pub mod rpc;
+pub mod summary;
 pub mod types;
+pub mod v1;
 
 /// The SDK is built from this repository, so its revision is the commit the runtime was built
 /// from, marked dirty when the SDK or the permission model had uncommitted changes.
@@ -68,6 +70,14 @@ pub enum Target {
     SplDelegate {
         source: Pubkey,
     },
+    /// SPL Token mint authorities (mint / freeze / thaw).
+    SplMint {
+        mint: Pubkey,
+    },
+    /// SPL Token account close authority.
+    SplClose {
+        source: Pubkey,
+    },
     /// A Token-2022 account's delegate; the mint is read for its extensions.
     Token2022Delegate {
         source: Pubkey,
@@ -80,14 +90,24 @@ pub enum Target {
         mint: Pubkey,
         plan: Option<Pubkey>,
     },
+    /// A Squads V4 spending limit and its parent multisig account.
+    SquadsSpendingLimit {
+        spending_limit: Pubkey,
+        multisig: Pubkey,
+    },
 }
 
 impl Target {
-    fn key(&self) -> String {
+    pub fn key(&self) -> String {
         match self {
             Self::SplDelegate { source } => format!("spl:{source}"),
+            Self::SplMint { mint } => format!("spl-mint:{mint}"),
+            Self::SplClose { source } => format!("spl-close:{source}"),
             Self::Token2022Delegate { source, .. } => format!("token-2022:{source}"),
             Self::Subscription { delegation, .. } => format!("subscription:{delegation}"),
+            Self::SquadsSpendingLimit { spending_limit, .. } => {
+                format!("squads-spending-limit:{spending_limit}")
+            }
         }
     }
 }
@@ -363,7 +383,130 @@ pub(crate) fn subscription_state(
     Ok(state)
 }
 
+fn spl_mint_state(snapshot: &Snapshot, mint: Pubkey) -> Result<spl::AuthorityState, sdk::Error> {
+    let account = |key: Pubkey| {
+        snapshot
+            .accounts
+            .iter()
+            .find(|(address, _)| *address == key)
+            .map(|(_, account)| account.clone())
+            .ok_or(sdk::Error::InsufficientEvidence)
+    };
+    let mut state = spl::AuthorityState {
+        address: mint,
+        account: account(mint)?,
+        authorities: Vec::new(),
+    };
+    for required in spl::MintAdapter.source_requirements(&state).accounts {
+        state.authorities.push((required, account(required)?));
+    }
+    Ok(state)
+}
+
+fn spl_close_state(snapshot: &Snapshot, source: Pubkey) -> Result<spl::AuthorityState, sdk::Error> {
+    let account = |key: Pubkey| {
+        snapshot
+            .accounts
+            .iter()
+            .find(|(address, _)| *address == key)
+            .map(|(_, account)| account.clone())
+            .ok_or(sdk::Error::InsufficientEvidence)
+    };
+    let mut state = spl::AuthorityState {
+        address: source,
+        account: account(source)?,
+        authorities: Vec::new(),
+    };
+    for required in spl::CloseAdapter.source_requirements(&state).accounts {
+        state.authorities.push((required, account(required)?));
+    }
+    Ok(state)
+}
+
+fn squads_state(
+    snapshot: &Snapshot,
+    spending_limit: Pubkey,
+    multisig: Pubkey,
+) -> Result<squads::State, sdk::Error> {
+    let account = |key: Pubkey| {
+        snapshot
+            .accounts
+            .iter()
+            .find(|(address, _)| *address == key)
+            .map(|(_, account)| account.clone())
+            .ok_or(sdk::Error::InsufficientEvidence)
+    };
+    Ok(squads::State {
+        address: spending_limit,
+        account: account(spending_limit)?,
+        multisig: account(multisig)?,
+    })
+}
+
 fn compile(snapshot: &Snapshot, catalog: &Catalog, id: &str) -> (Vec<ProgramVersion>, Projection) {
+    compile_inner(snapshot, catalog, id, None)
+}
+
+/// Read-only lenient compilation when a newly activated Solana feature is unknown to the pinned
+/// Agave runtime. Still verifies loader-v3 ELF bytes and loaded image hashes against the catalog.
+pub(crate) fn compile_lenient(
+    snapshot: &Snapshot,
+    catalog: &Catalog,
+    id: &str,
+    lenient_features: &solana_svm_feature_set::SVMFeatureSet,
+) -> (Vec<ProgramVersion>, Projection) {
+    compile_inner(snapshot, catalog, id, Some(lenient_features))
+}
+
+fn context_with_mode(
+    program_id: Pubkey,
+    snapshot: &Snapshot,
+    catalog: &Catalog,
+    id: &str,
+    versions: &mut Vec<ProgramVersion>,
+    lenient_features: Option<&solana_svm_feature_set::SVMFeatureSet>,
+) -> Result<Context, sdk::Error> {
+    let observed = &snapshot.observation;
+    let record = catalog
+        .resolve(&observed.cluster, &program_id, observed.slot, None)
+        .map_err(|_| sdk::Error::UnsupportedVersion)?;
+    if !versions.contains(record) {
+        versions.push(record.clone());
+    }
+    if observed.origin == Origin::Finalized && record.deployment.starts_with("fixture:") {
+        return Err(sdk::Error::UnsupportedVersion);
+    }
+    if observed.origin == Origin::Finalized {
+        match lenient_features {
+            Some(features) => rpc::verify_program_lenient(snapshot, record, features)?,
+            None => rpc::verify_program(snapshot, record)?,
+        }
+    }
+    Ok(Context {
+        program_id,
+        native: NativeContext {
+            protocol: record.adapter.protocol.clone(),
+            deployment: record.deployment.clone(),
+            program_version: record.version.clone(),
+            adapter_version: record.adapter.version.clone(),
+        },
+        evidence: EvidenceBundle {
+            references: vec![
+                format!("journal:sha256:{id}"),
+                record.provenance.evidence_reference.clone(),
+                format!("catalyst-sdk:git:{SDK_REVISION}"),
+            ],
+            observed_at: format!("{}:{}:{}", observed.cluster, observed.bank, observed.slot),
+        },
+    })
+}
+
+fn compile_inner(
+    snapshot: &Snapshot,
+    catalog: &Catalog,
+    id: &str,
+    lenient_features: Option<&solana_svm_feature_set::SVMFeatureSet>,
+) -> (Vec<ProgramVersion>, Projection) {
     let mut versions = Vec::new();
     let result = (|| {
         let mut authorizations = BTreeMap::new();
@@ -371,12 +514,13 @@ fn compile(snapshot: &Snapshot, catalog: &Catalog, id: &str) -> (Vec<ProgramVers
             let compiled = match target {
                 Target::SplDelegate { source } => {
                     let adapter = spl::DelegateAdapter;
-                    let context = context(
+                    let context = context_with_mode(
                         adapter.protocol().program_id,
                         snapshot,
                         catalog,
                         id,
                         &mut versions,
+                        lenient_features,
                     )?;
                     if !adapter.supports(&context.native) {
                         return Err(sdk::Error::UnsupportedVersion);
@@ -384,20 +528,59 @@ fn compile(snapshot: &Snapshot, catalog: &Catalog, id: &str) -> (Vec<ProgramVers
                     let state = spl_state(snapshot, *source)?;
                     sdk::compile_state(&adapter, &state, &context)?
                 }
-                Target::Token2022Delegate { source, mint } => {
-                    let adapter = token2022::Token2022Adapter;
-                    let context = context(
+                Target::SplMint { mint } => {
+                    let adapter = spl::MintAdapter;
+                    let context = context_with_mode(
                         adapter.protocol().program_id,
                         snapshot,
                         catalog,
                         id,
                         &mut versions,
+                        lenient_features,
+                    )?;
+                    if !adapter.supports(&context.native) {
+                        return Err(sdk::Error::UnsupportedVersion);
+                    }
+                    let state = spl_mint_state(snapshot, *mint)?;
+                    sdk::compile_state(&adapter, &state, &context)?
+                }
+                Target::SplClose { source } => {
+                    let adapter = spl::CloseAdapter;
+                    let context = context_with_mode(
+                        adapter.protocol().program_id,
+                        snapshot,
+                        catalog,
+                        id,
+                        &mut versions,
+                        lenient_features,
+                    )?;
+                    if !adapter.supports(&context.native) {
+                        return Err(sdk::Error::UnsupportedVersion);
+                    }
+                    let state = spl_close_state(snapshot, *source)?;
+                    sdk::compile_state(&adapter, &state, &context)?
+                }
+                Target::Token2022Delegate { source, mint } => {
+                    let adapter = token2022::Token2022Adapter;
+                    let context = context_with_mode(
+                        adapter.protocol().program_id,
+                        snapshot,
+                        catalog,
+                        id,
+                        &mut versions,
+                        lenient_features,
                     )?;
                     if !adapter.supports(&context.native) {
                         return Err(sdk::Error::UnsupportedVersion);
                     }
                     let state = token2022_state(snapshot, *source, *mint)?;
-                    sdk::compile_state(&adapter, &state, &context)?
+                    match sdk::compile_state(&adapter, &state, &context) {
+                        Ok(grants) => grants,
+                        Err(sdk::Error::UnsupportedOperation) => {
+                            sdk::compile_state(&token2022::Token2022PartialAdapter, &state, &context)?
+                        }
+                        Err(error) => return Err(error),
+                    }
                 }
                 Target::Subscription {
                     delegation,
@@ -406,8 +589,32 @@ fn compile(snapshot: &Snapshot, catalog: &Catalog, id: &str) -> (Vec<ProgramVers
                     mint,
                     plan,
                 } => {
-                    let (grant_context, token_context) =
-                        subscription_contexts(snapshot, catalog, id, &mut versions)?;
+                    let (grant_context, token_context) = if lenient_features.is_some() {
+                        let adapter = subscriptions::DelegationAdapter;
+                        let g = context_with_mode(
+                            adapter.protocol().program_id,
+                            snapshot,
+                            catalog,
+                            id,
+                            &mut versions,
+                            lenient_features,
+                        )?;
+                        let t = context_with_mode(
+                            spl::DelegateAdapter.protocol().program_id,
+                            snapshot,
+                            catalog,
+                            id,
+                            &mut versions,
+                            lenient_features,
+                        )?;
+                        if !adapter.supports(&g.native) || !spl::DelegateAdapter.supports(&t.native)
+                        {
+                            return Err(sdk::Error::UnsupportedVersion);
+                        }
+                        (g, t)
+                    } else {
+                        subscription_contexts(snapshot, catalog, id, &mut versions)?
+                    };
                     let state = subscription_state(
                         snapshot,
                         *delegation,
@@ -418,6 +625,25 @@ fn compile(snapshot: &Snapshot, catalog: &Catalog, id: &str) -> (Vec<ProgramVers
                         token_context.native.program_version,
                     )?;
                     sdk::compile_state(&subscriptions::DelegationAdapter, &state, &grant_context)?
+                }
+                Target::SquadsSpendingLimit {
+                    spending_limit,
+                    multisig,
+                } => {
+                    let adapter = squads::SpendingLimitAdapter;
+                    let context = context_with_mode(
+                        adapter.protocol().program_id,
+                        snapshot,
+                        catalog,
+                        id,
+                        &mut versions,
+                        lenient_features,
+                    )?;
+                    if !adapter.supports(&context.native) {
+                        return Err(sdk::Error::UnsupportedVersion);
+                    }
+                    let state = squads_state(snapshot, *spending_limit, *multisig)?;
+                    sdk::compile_state(&adapter, &state, &context)?
                 }
             };
             for authorization in compiled {

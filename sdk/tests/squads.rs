@@ -512,11 +512,31 @@ fn unrepresented_or_malformed_state_fails_closed() {
         compile(&reparented, &context()),
         Error::InvalidState(_)
     ));
+    // Autonomous multisigs (config_authority == Pubkey::default()) compile their Spend
+    // authorization read-only without a single-signer RevokeAuthority grant, and stay fail-closed
+    // on single-signer removal actions and diffs.
     let mut autonomous = state(&accounts);
     autonomous.multisig.data[40..72].fill(0);
+    let autonomous_grants = compile_state(&SpendingLimitAdapter, &autonomous, &context()).unwrap();
+    assert_eq!(autonomous_grants.len(), 1);
+    assert_eq!(autonomous_grants[0].capability, Capability::Spend);
     assert_eq!(
-        compile(&autonomous, &context()),
-        Error::UnsupportedOperation
+        actions(
+            &SpendingLimitAdapter,
+            &autonomous_grants[0],
+            &autonomous,
+            &context()
+        ),
+        Err(Error::UnsupportedOperation)
+    );
+    assert_eq!(
+        catalyst_sdk::diff_transaction(
+            &SpendingLimitAdapter,
+            &[],
+            &autonomous,
+            &context()
+        ),
+        Err(Error::UnsupportedOperation)
     );
     let mut lamports = state(&accounts);
     lamports.account.data[73..105].fill(0);

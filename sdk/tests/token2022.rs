@@ -692,3 +692,132 @@ fn owner_revoke_clears_a_replacement_delegate_but_not_the_mint_wide_delegate() {
     assert_eq!(remaining, vec![grants[1].clone()]);
     assert_eq!(transfer(&replaced, key(7), 26).raw_result, Ok(()));
 }
+
+#[test]
+fn partial_observability_reads_institutional_extensions_while_actions_fail_closed() {
+    use spl_token_2022_interface::extension::{
+        confidential_transfer::ConfidentialTransferMint,
+        cpi_guard::CpiGuard,
+        default_account_state::DefaultAccountState,
+        pausable::{PausableAccount, PausableConfig},
+        permanent_delegate::PermanentDelegate,
+        transfer_fee::{TransferFeeAmount, TransferFeeConfig},
+        transfer_hook::{TransferHook, TransferHookAccount},
+        BaseStateWithExtensionsMut, Extension, StateWithExtensionsMut,
+    };
+
+    macro_rules! with_mint_and_permanent {
+        ($state:expr, $ext:ty) => {{
+            let base = StateWithExtensions::<Mint>::unpack(&$state.mint.1.data)
+                .unwrap()
+                .base;
+            let size = ExtensionType::try_calculate_account_len::<Mint>(&[
+                ExtensionType::PermanentDelegate,
+                <$ext as Extension>::TYPE,
+            ])
+            .unwrap();
+            $state.mint.1.data = vec![0; size];
+            let mut decoded =
+                StateWithExtensionsMut::<Mint>::unpack_uninitialized(&mut $state.mint.1.data)
+                    .unwrap();
+            let perm = decoded.init_extension::<PermanentDelegate>(true).unwrap();
+            perm.delegate = Some(key(7)).try_into().unwrap();
+            decoded.init_extension::<$ext>(true).unwrap();
+            decoded.base = base;
+            decoded.pack_base();
+            decoded.init_account_type().unwrap();
+        }};
+    }
+
+    macro_rules! with_account_ext {
+        ($state:expr, $ext:ty) => {{
+            let base = StateWithExtensions::<TokenAccount>::unpack(&$state.source.account.data)
+                .unwrap()
+                .base;
+            let size =
+                ExtensionType::try_calculate_account_len::<TokenAccount>(&[<$ext as Extension>::TYPE])
+                    .unwrap();
+            $state.source.account.data = vec![0; size];
+            let mut decoded = StateWithExtensionsMut::<TokenAccount>::unpack_uninitialized(
+                &mut $state.source.account.data,
+            )
+            .unwrap();
+            decoded.init_extension::<$ext>(true).unwrap();
+            decoded.base = base;
+            decoded.pack_base();
+            decoded.init_account_type().unwrap();
+        }};
+    }
+
+    // TransferFeeConfig (+ TransferFeeAmount), TransferHook (+ TransferHookAccount),
+    // Pausable (+ PausableAccount), DefaultAccountState all compile as Partial with both
+    // active delegate and permanent delegate visible, while strict adapter & actions fail closed.
+    let mut fee_state = fixture();
+    with_mint_and_permanent!(fee_state, TransferFeeConfig);
+    with_account_ext!(fee_state, TransferFeeAmount);
+
+    let mut hook_state = fixture();
+    with_mint_and_permanent!(hook_state, TransferHook);
+    with_account_ext!(hook_state, TransferHookAccount);
+
+    let mut pause_state = fixture();
+    with_mint_and_permanent!(pause_state, PausableConfig);
+    with_account_ext!(pause_state, PausableAccount);
+
+    let mut default_acct_state = fixture();
+    with_mint_and_permanent!(default_acct_state, DefaultAccountState);
+
+    for (label, state) in [
+        ("TransferFeeConfig", fee_state),
+        ("TransferHook", hook_state),
+        ("Pausable", pause_state),
+        ("DefaultAccountState", default_acct_state),
+    ] {
+        // Strict adapter stays strictly fail-closed.
+        assert_eq!(
+            sdk::compile_state(&Token2022Adapter, &state, &context()),
+            Err(Error::UnsupportedOperation),
+            "{label} strict"
+        );
+        // Partial adapter exposes delegate + permanent delegate marked Partial.
+        let grants = sdk::compile_state(&Token2022PartialAdapter, &state, &context())
+            .unwrap_or_else(|e| panic!("{label} partial failed: {e:?}"));
+        assert_eq!(grants.len(), 2, "{label} should emit delegate + permanent delegate");
+        assert!(
+            grants.iter().all(|g| g.observability == arm::Observability::Partial),
+            "{label} grants must be Observability::Partial"
+        );
+        // Actions and transaction diffs stay strictly fail-closed on non-allowlisted extensions.
+        let revoke_ix = instruction::revoke(
+            &token2022::ID,
+            &state.source.address,
+            &key(4),
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            sdk::actions(&Token2022PartialAdapter, &grants[0], &state, &context()),
+            Err(Error::UnsupportedOperation),
+            "{label} actions must fail closed"
+        );
+        assert_eq!(
+            sdk::diff_transaction(&Token2022PartialAdapter, &[revoke_ix], &state, &context()),
+            Err(Error::UnsupportedOperation),
+            "{label} diff must fail closed"
+        );
+    }
+
+    // Unlisted extensions (ConfidentialTransferMint, CpiGuard) fail closed even in partial mode.
+    let mut confidential = fixture();
+    with_mint_and_permanent!(confidential, ConfidentialTransferMint);
+    assert_eq!(
+        sdk::compile_state(&Token2022PartialAdapter, &confidential, &context()),
+        Err(Error::UnsupportedOperation)
+    );
+    let mut cpi_guard = fixture();
+    with_account_ext!(cpi_guard, CpiGuard);
+    assert_eq!(
+        sdk::compile_state(&Token2022PartialAdapter, &cpi_guard, &context()),
+        Err(Error::UnsupportedOperation)
+    );
+}

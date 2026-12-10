@@ -204,11 +204,32 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             let mut app = router(journal.clone());
             if let Ok(url) = std::env::var("RPC_URL") {
                 let client = RpcClient::new_with_timeout_and_commitment(
-                    url,
+                    url.clone(),
                     Duration::from_secs(30),
                     CommitmentConfig::finalized(),
                 );
-                app = app.merge(action_router(journal, client));
+                app = app.merge(action_router(journal.clone(), client));
+
+                let v1_client = std::sync::Arc::new(RpcClient::new_with_timeout_and_commitment(
+                    url,
+                    Duration::from_secs(30),
+                    CommitmentConfig::finalized(),
+                ));
+                let initial_catalog = match std::env::var("LIVE_CATALOG") {
+                    Ok(path) if !path.is_empty() => {
+                        let raw = std::fs::read(&path)?;
+                        let versions: Vec<ProgramVersion> = serde_json::from_slice(&raw)?;
+                        Catalog::new(versions)?
+                    }
+                    _ => Catalog::new(Vec::new())?,
+                };
+                let v1_state = catalyst_indexer::v1::V1State::new(
+                    journal,
+                    v1_client,
+                    catalyst_indexer::features::FeatureCache::new(),
+                    initial_catalog,
+                );
+                app = app.merge(catalyst_indexer::v1::router(v1_state));
             }
             let listener = tokio::net::TcpListener::bind(address).await?;
             axum::serve(listener, app)

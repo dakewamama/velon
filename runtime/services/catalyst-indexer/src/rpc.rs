@@ -9,7 +9,7 @@ use axum::{
 use base64::{Engine, engine::general_purpose::STANDARD};
 use cataloger::{Catalog, ProgramVersion};
 use catalyst_sdk::{
-    self as sdk, ActionKind, Adapter, Error as AdapterError, spl, subscriptions, token2022,
+    self as sdk, ActionKind, Adapter, Error as AdapterError, spl, squads, subscriptions, token2022,
 };
 use mollusk_svm::{Mollusk, program::ProgramCache};
 use serde::{Deserialize, Serialize};
@@ -203,8 +203,11 @@ impl Scope {
                 return Err(Error::InvalidObservation("duplicate target"));
             }
             match target {
-                Target::SplDelegate { source } => {
+                Target::SplDelegate { source } | Target::SplClose { source } => {
                     keys.insert(*source);
+                }
+                Target::SplMint { mint } => {
+                    keys.insert(*mint);
                 }
                 Target::Token2022Delegate { source, mint } => {
                     keys.extend([*source, *mint]);
@@ -225,12 +228,20 @@ impl Scope {
                         keys.insert(EVENT_AUTHORITY);
                     }
                 }
+                Target::SquadsSpendingLimit {
+                    spending_limit,
+                    multisig,
+                } => {
+                    keys.extend([*spending_limit, *multisig]);
+                    keys.insert(squads::SpendingLimitAdapter.protocol().program_id);
+                }
             }
         }
         for program in [
             spl::DelegateAdapter.protocol().program_id,
             token2022::Token2022Adapter.protocol().program_id,
             subscriptions::DelegationAdapter.protocol().program_id,
+            squads::SpendingLimitAdapter.protocol().program_id,
         ] {
             if keys.contains(&program) && verifiable(&program) {
                 keys.insert(get_program_data_address(&program));
@@ -724,6 +735,9 @@ impl Token {
                 Target::SplDelegate { source: key }
                 | Target::Token2022Delegate { source: key, .. } => *key == source,
                 Target::Subscription { delegation, .. } => *delegation == source,
+                Target::SplMint { .. }
+                | Target::SplClose { .. }
+                | Target::SquadsSpendingLimit { .. } => false,
             })
             .cloned()
             .ok_or(AdapterError::UnsupportedOperation)?;
@@ -775,6 +789,11 @@ impl Token {
                 {
                     witnesses.insert(Pubkey::new_from_array(payer));
                 }
+            }
+            Target::SplMint { .. }
+            | Target::SplClose { .. }
+            | Target::SquadsSpendingLimit { .. } => {
+                return Err(AdapterError::UnsupportedOperation.into());
             }
         }
         Ok(Scope {
@@ -2038,4 +2057,1058 @@ pub(crate) fn verify_program(
             _ => AdapterError::UnsupportedVersion,
         })?;
     Ok(())
+}
+
+/// Read-only lenient loader verification used ONLY when a newly activated Solana feature is
+/// unknown to the pinned Agave runtime. Still enforces exact deployment slot, raw ELF hash,
+/// sBPF version, and loaded `.text`/`.rodata` hashes — never accepting binary tampering.
+pub(crate) fn verify_program_lenient(
+    snapshot: &Snapshot,
+    version: &ProgramVersion,
+    lenient_features: &SVMFeatureSet,
+) -> Result<(), AdapterError> {
+    let observed = &snapshot.observation;
+    if clock(&snapshot.accounts, observed.slot)?.unix_timestamp != observed.unix_timestamp {
+        return Err(AdapterError::InvalidState(
+            "clock timestamp mismatch".into(),
+        ));
+    }
+    let account = |key| {
+        snapshot
+            .accounts
+            .iter()
+            .find(|(address, _)| *address == key)
+            .map(|(_, account)| account)
+            .ok_or(AdapterError::InsufficientEvidence)
+    };
+    let program = account(version.program_id)?;
+    if program.owner != bpf_loader_upgradeable::id() {
+        return Err(AdapterError::UnsupportedVersion);
+    }
+    if program.lamports == 0
+        || !program.executable
+        || program.data.len() != UpgradeableLoaderState::size_of_program()
+    {
+        return Err(AdapterError::InvalidState("loader program account".into()));
+    }
+    let UpgradeableLoaderState::Program {
+        programdata_address,
+    } = bincode::deserialize(&program.data)
+        .map_err(|_| AdapterError::InvalidState("loader program data".into()))?
+    else {
+        return Err(AdapterError::InvalidState("loader program state".into()));
+    };
+    if programdata_address != get_program_data_address(&version.program_id) {
+        return Err(AdapterError::InvalidState(
+            "loader programdata address".into(),
+        ));
+    }
+    let data = account(programdata_address)?;
+    let offset = UpgradeableLoaderState::size_of_programdata_metadata();
+    if data.lamports == 0
+        || data.owner != bpf_loader_upgradeable::id()
+        || data.executable
+        || data.data.len() <= offset
+    {
+        return Err(AdapterError::InvalidState(
+            "loader programdata account".into(),
+        ));
+    }
+    let UpgradeableLoaderState::ProgramData { slot, .. } =
+        bincode::deserialize(&data.data[..offset])
+            .map_err(|_| AdapterError::InvalidState("loader programdata metadata".into()))?
+    else {
+        return Err(AdapterError::InvalidState(
+            "loader programdata state".into(),
+        ));
+    };
+    let raw_elf_hash = format!("sha256:{:x}", Sha256::digest(&data.data[offset..]));
+    if slot >= observed.slot
+        || version.deployment != format!("solana:loader-v3:{programdata_address}:{slot}")
+        || version.version != raw_elf_hash
+    {
+        return Err(AdapterError::UnsupportedVersion);
+    }
+    let identity = executable_identity(&data.data[offset..], lenient_features)
+        .map_err(|_| AdapterError::UnsupportedVersion)?;
+    let evidence = version
+        .executable
+        .as_ref()
+        .ok_or(AdapterError::InsufficientEvidence)?;
+    if evidence.programdata_address != programdata_address
+        || evidence.observed_slot > observed.slot
+        || observed.slot < version.supported_from_slot
+        || observed.slot >= version.supported_until_slot_exclusive
+        || evidence.identity.raw_elf_hash != identity.raw_elf_hash
+        || evidence.identity.sbpf_version != identity.sbpf_version
+        || evidence.identity.loaded_text_hash != identity.loaded_text_hash
+        || evidence.identity.loaded_ro_hash != identity.loaded_ro_hash
+    {
+        return Err(AdapterError::UnsupportedVersion);
+    }
+    Ok(())
+}
+
+/// Check whether a single compiled authorization in `record` has a strictly revocable action.
+pub fn is_revocable(record: &Record, authorization: &arm::Authorization) -> bool {
+    if authorization.observability != arm::Observability::Exact {
+        return false;
+    }
+    let source: Pubkey = match authorization.native_context.protocol.as_str() {
+        "spl-token" | "token-2022" => {
+            if authorization.resource.namespace != "solana:token-account" {
+                return false;
+            }
+            let Ok(key) = authorization.resource.id.parse() else {
+                return false;
+            };
+            key
+        }
+        "subscriptions" => {
+            if matches!(authorization.authority_kind, AuthorityKind::Direct) {
+                return false;
+            }
+            let Some(delegation_str) = authorization.id.split(':').nth(1) else {
+                return false;
+            };
+            let Ok(key) = delegation_str.parse() else {
+                return false;
+            };
+            key
+        }
+        _ => return false,
+    };
+    let Ok(token) = Token::of(&record.snapshot.targets, source) else {
+        return false;
+    };
+    let Ok((ctx, ver)) = token.context(&record.snapshot, &record.versions, &record.id) else {
+        return false;
+    };
+    token
+        .action(&record.snapshot, (&ctx, &ver), source, Kind::Revoke)
+        .is_ok()
+}
+
+const ASSOCIATED_TOKEN_PROGRAM_ID: Pubkey =
+    solana_pubkey::pubkey!("ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL");
+const SUBSCRIPTIONS_DELEGATOR_OFFSET: usize = 3;
+const SQUADS_SPENDING_LIMIT_DISC: [u8; 8] = [10, 201, 27, 160, 218, 195, 222, 152];
+const MAX_TARGETS_PER_SCOPE: usize = 25;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct InspectedAuthorization {
+    pub authorization: arm::Authorization,
+    pub state_version: String,
+    pub scope_id: String,
+    pub plain_summary: String,
+    pub allowance_label: String,
+    pub status_label: crate::summary::StatusLabel,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exposure: Option<String>,
+    pub revocable: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub program_identity: Option<cataloger::executable::ExecutableIdentity>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct UnverifiedAuthority {
+    pub source: String,
+    pub protocol: String,
+    pub reason: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub delegate: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mint: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub delegated_amount: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub decimals: Option<u8>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct InspectionCoverage {
+    pub complete: bool,
+    pub protocols_checked: Vec<String>,
+    pub scopes_observed: usize,
+    pub targets_discovered: usize,
+    pub targets_verified: usize,
+    pub targets_unverified: usize,
+    pub unread_accounts: usize,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct WalletInspection {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub state_version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scope_id: Option<String>,
+    pub state_versions: Vec<String>,
+    pub cluster: String,
+    pub slot: u64,
+    pub unix_timestamp: i64,
+    pub coverage: InspectionCoverage,
+    pub runtime_warnings: Vec<String>,
+    pub authorizations: Vec<InspectedAuthorization>,
+    pub unverified: Vec<UnverifiedAuthority>,
+}
+
+struct DiscoveredTarget {
+    target: Target,
+    witnesses: Vec<Pubkey>,
+    source: Pubkey,
+    protocol: String,
+    reported_delegate: Option<String>,
+    reported_mint: Option<String>,
+    reported_amount: Option<String>,
+    decimals: Option<u8>,
+}
+
+fn read_pubkey(data: &[u8], offset: usize) -> Option<Pubkey> {
+    let slice = data.get(offset..offset + 32)?;
+    Some(Pubkey::new_from_array(slice.try_into().ok()?))
+}
+
+async fn get_token_accounts_by_owner(
+    client: &RpcClient,
+    owner: Pubkey,
+    program_id: Pubkey,
+) -> Result<Vec<(Pubkey, Account)>, Error> {
+    let response: Response<Vec<solana_rpc_client_api::response::RpcKeyedAccount>> = client
+        .send(
+            RpcRequest::GetTokenAccountsByOwner,
+            serde_json::json!([
+                owner.to_string(),
+                { "programId": program_id.to_string() },
+                {
+                    "encoding": "base64",
+                    "commitment": client.commitment().commitment.to_string(),
+                }
+            ]),
+        )
+        .await?;
+    let mut out = Vec::with_capacity(response.value.len());
+    for keyed in response.value {
+        let Ok(key) = keyed.pubkey.parse::<Pubkey>() else {
+            continue;
+        };
+        if let Some(account) = keyed.account.to_account() {
+            out.push((key, account));
+        }
+    }
+    Ok(out)
+}
+
+async fn get_program_accounts_filtered(
+    client: &RpcClient,
+    program_id: Pubkey,
+    filters: Vec<serde_json::Value>,
+) -> Result<Vec<(Pubkey, Account)>, Error> {
+    let response: Vec<solana_rpc_client_api::response::RpcKeyedAccount> = client
+        .send(
+            RpcRequest::GetProgramAccounts,
+            serde_json::json!([
+                program_id.to_string(),
+                {
+                    "encoding": "base64",
+                    "commitment": client.commitment().commitment.to_string(),
+                    "filters": filters,
+                }
+            ]),
+        )
+        .await?;
+    let mut out = Vec::with_capacity(response.len());
+    for keyed in response {
+        let Ok(key) = keyed.pubkey.parse::<Pubkey>() else {
+            continue;
+        };
+        if let Some(account) = keyed.account.to_account() {
+            out.push((key, account));
+        }
+    }
+    Ok(out)
+}
+
+async fn fetch_accounts_chunked(
+    client: &RpcClient,
+    keys: &[Pubkey],
+) -> Result<BTreeMap<Pubkey, Account>, Error> {
+    let mut map = BTreeMap::new();
+    for chunk in keys.chunks(100) {
+        let resp = client
+            .get_multiple_ui_accounts_with_config(
+                chunk,
+                RpcAccountInfoConfig {
+                    encoding: Some(UiAccountEncoding::Base64),
+                    commitment: Some(client.commitment()),
+                    ..Default::default()
+                },
+            )
+            .await?;
+        for (key, value) in chunk.iter().zip(resp.value) {
+            if let Some(acc) = value.and_then(|v| v.to_account()) {
+                map.insert(*key, acc);
+            }
+        }
+    }
+    Ok(map)
+}
+
+fn mint_decimals_and_perm(account: &Account) -> (Option<u8>, Option<Pubkey>) {
+    if account.owner == spl_token_interface::id() {
+        if let Ok(mint) =
+            <spl_token_interface::state::Mint as solana_program_pack::Pack>::unpack(&account.data)
+        {
+            return (Some(mint.decimals), None);
+        }
+    } else if account.owner == spl_token_2022_interface::id()
+        && let Ok(mint) = StateWithExtensions::<spl_token_2022_interface::state::Mint>::unpack(
+            &account.data,
+        )
+    {
+        use spl_token_2022_interface::extension::{
+            BaseStateWithExtensions, permanent_delegate::PermanentDelegate,
+        };
+        let perm = mint
+            .get_extension::<PermanentDelegate>()
+            .ok()
+            .and_then(|ext| Option::<Pubkey>::from(ext.delegate));
+        return (Some(mint.base.decimals), perm);
+    }
+    (None, None)
+}
+
+fn chunk_targets(items: Vec<DiscoveredTarget>) -> Vec<Vec<DiscoveredTarget>> {
+    let mut chunks: Vec<Vec<DiscoveredTarget>> = Vec::new();
+    let mut current: Vec<DiscoveredTarget> = Vec::new();
+    let mut current_keys: BTreeSet<Pubkey> = BTreeSet::new();
+    // Reserve space for clock + up to 4 programs + 4 programdata + event authority = 10 keys.
+    const MAX_KEYS_PER_CHUNK: usize = 85;
+
+    for item in items {
+        let mut needed: BTreeSet<Pubkey> = item.witnesses.iter().copied().collect();
+        needed.insert(item.source);
+        match &item.target {
+            Target::Token2022Delegate { mint, .. } => {
+                needed.insert(*mint);
+            }
+            Target::Subscription {
+                delegation,
+                authority,
+                source,
+                mint,
+                plan,
+            } => {
+                needed.extend([*delegation, *authority, *source, *mint]);
+                needed.extend(*plan);
+            }
+            Target::SquadsSpendingLimit {
+                spending_limit,
+                multisig,
+            } => {
+                needed.extend([*spending_limit, *multisig]);
+            }
+            _ => {}
+        }
+        let added = needed.difference(&current_keys).count();
+        if !current.is_empty()
+            && (current.len() >= MAX_TARGETS_PER_SCOPE
+                || current_keys.len() + added > MAX_KEYS_PER_CHUNK)
+        {
+            chunks.push(current);
+            current = Vec::new();
+            current_keys.clear();
+        }
+        current_keys.extend(needed);
+        current.push(item);
+    }
+    if !current.is_empty() {
+        chunks.push(current);
+    }
+    chunks
+}
+
+fn resolve_program_identity(
+    versions: &[ProgramVersion],
+    protocol: &str,
+) -> Option<cataloger::executable::ExecutableIdentity> {
+    versions
+        .iter()
+        .find(|v| v.adapter.protocol == protocol)
+        .and_then(|v| v.executable.as_ref().map(|e| e.identity.clone()))
+}
+
+fn evaluate_chunk(
+    record: &Record,
+    catalog: &Catalog,
+    owner: Pubkey,
+    chunk: &[DiscoveredTarget],
+    balances: &BTreeMap<Pubkey, (u64, Option<u8>)>,
+    runtime_warnings: &mut Vec<String>,
+) -> (Vec<InspectedAuthorization>, Vec<UnverifiedAuthority>) {
+    let mut strict_compiled = matches!(record.projection, crate::Projection::Compiled { .. });
+    let mut authorizations_out = Vec::new();
+    let mut unverified_out = Vec::new();
+
+    let (versions_used, grants): (Vec<ProgramVersion>, Option<Vec<arm::Authorization>>) =
+        match &record.projection {
+            crate::Projection::Compiled { authorizations } => {
+                (record.versions.clone(), Some(authorizations.clone()))
+            }
+            _ => {
+                // Check whether failure was solely due to an unknown newly activated Agave feature.
+                if let Some(features) = &record.snapshot.features
+                    && matches!(
+                        features.runtime(record.snapshot.observation.slot),
+                        Err(Error::InvalidObservation(
+                            "feature unknown to the pinned runtime"
+                        ))
+                    )
+                    && let Ok((lenient_svm, warnings)) =
+                        features.runtime_lenient(record.snapshot.observation.slot)
+                {
+                    for w in warnings {
+                        if !runtime_warnings.contains(&w) {
+                            runtime_warnings.push(w);
+                        }
+                    }
+                    let (v, proj) =
+                        crate::compile_lenient(&record.snapshot, catalog, &record.id, &lenient_svm);
+                    strict_compiled = false;
+                    match proj {
+                        crate::Projection::Compiled { authorizations } => (v, Some(authorizations)),
+                        _ => (v, None),
+                    }
+                } else {
+                    (record.versions.clone(), None)
+                }
+            }
+        };
+
+    if let Some(grants) = grants {
+        let scope_id = record.snapshot.scope_id().unwrap_or_default();
+        for grant in grants {
+            let revocable = strict_compiled && is_revocable(record, &grant);
+            let source_key = grant.resource.id.parse::<Pubkey>().ok();
+            let (bal, dec) = source_key
+                .and_then(|k| balances.get(&k).copied())
+                .unwrap_or((0, None));
+            let bal_opt = source_key.and_then(|k| balances.get(&k).map(|(b, _)| *b));
+            let token_meta = dec.map(|d| crate::summary::TokenMeta {
+                symbol: None,
+                name: None,
+                verified: false,
+                decimals: Some(d),
+            });
+            let facts = crate::summary::Facts {
+                viewer: Some(owner.to_string()),
+                yours: false,
+                token: token_meta,
+                delegate: None,
+                now: Some(record.snapshot.observation.unix_timestamp),
+                then: false,
+            };
+            let summary = crate::summary::summarize_authorization(
+                &grant,
+                &facts,
+                bal_opt.or(if bal > 0 { Some(bal) } else { None }),
+            );
+            let program_identity =
+                resolve_program_identity(&versions_used, &grant.native_context.protocol);
+            authorizations_out.push(InspectedAuthorization {
+                authorization: grant,
+                state_version: record.id.clone(),
+                scope_id: scope_id.clone(),
+                plain_summary: summary.plain_summary,
+                allowance_label: summary.allowance_label,
+                status_label: summary.status_label,
+                exposure: summary.exposure,
+                revocable,
+                program_identity,
+            });
+        }
+    } else {
+        let reason = match &record.projection {
+            crate::Projection::Unsupported { reason }
+            | crate::Projection::Incomplete { reason }
+            | crate::Projection::Invalid { reason } => reason.clone(),
+            crate::Projection::Compiled { .. } => "unverified".into(),
+        };
+        for item in chunk {
+            unverified_out.push(UnverifiedAuthority {
+                source: item.source.to_string(),
+                protocol: item.protocol.clone(),
+                reason: reason.clone(),
+                delegate: item.reported_delegate.clone(),
+                mint: item.reported_mint.clone(),
+                delegated_amount: item.reported_amount.clone(),
+                decimals: item.decimals,
+            });
+        }
+    }
+
+    (authorizations_out, unverified_out)
+}
+
+/// In-process wallet discovery, compilation, and plain-language summarization across
+/// SPL Token, Token-2022, Subscriptions, and Squads V4 over a shared `Arc<RpcClient>`.
+pub async fn observe_wallet_in_process(
+    client: &Arc<RpcClient>,
+    journal: &Journal,
+    feature_cache: &crate::features::FeatureCache,
+    catalog: &Catalog,
+    owner: Pubkey,
+    protocols: &[String],
+) -> Result<WalletInspection, Error> {
+    if !client.commitment().is_finalized() {
+        return Err(Error::InvalidObservation("finalized commitment required"));
+    }
+    let want_all = protocols.is_empty();
+    let want = |name: &str| want_all || protocols.iter().any(|p| p == name);
+    let want_spl = want("spl-token");
+    let want_t22 = want("token-2022");
+    let want_subs = want("subscriptions");
+    let want_squads = want("squads-v4");
+
+    let mut protocols_checked = Vec::new();
+    if want_spl {
+        protocols_checked.push("spl-token".into());
+    }
+    if want_t22 {
+        protocols_checked.push("token-2022".into());
+    }
+    if want_subs {
+        protocols_checked.push("subscriptions".into());
+    }
+    if want_squads {
+        protocols_checked.push("squads-v4".into());
+    }
+
+    let spl_fut = async {
+        if want_spl {
+            get_token_accounts_by_owner(client, owner, spl_token_interface::id()).await
+        } else {
+            Ok(Vec::new())
+        }
+    };
+    let t22_fut = async {
+        if want_t22 {
+            get_token_accounts_by_owner(client, owner, spl_token_2022_interface::id()).await
+        } else {
+            Ok(Vec::new())
+        }
+    };
+    let subs_fut = async {
+        if want_subs {
+            get_program_accounts_filtered(
+                client,
+                subscriptions::DelegationAdapter.protocol().program_id,
+                vec![serde_json::json!({
+                    "memcmp": {
+                        "offset": SUBSCRIPTIONS_DELEGATOR_OFFSET,
+                        "bytes": owner.to_string(),
+                    }
+                })],
+            )
+            .await
+        } else {
+            Ok(Vec::new())
+        }
+    };
+    let squads_fut = async {
+        if want_squads {
+            let disc = bs58::encode(SQUADS_SPENDING_LIMIT_DISC).into_string();
+            get_program_accounts_filtered(
+                client,
+                squads::PROGRAM_ID,
+                vec![
+                    serde_json::json!({ "memcmp": { "offset": 0, "bytes": disc } }),
+                    serde_json::json!({ "memcmp": { "offset": 8, "bytes": owner.to_string() } }),
+                ],
+            )
+            .await
+        } else {
+            Ok(Vec::new())
+        }
+    };
+
+    let (genesis_res, spl_res, t22_res, subs_res, squads_res) =
+        tokio::join!(client.get_genesis_hash(), spl_fut, t22_fut, subs_fut, squads_fut);
+    let cluster = genesis_res?.to_string();
+
+    let mut unread_accounts = 0usize;
+    let mut discovered: Vec<DiscoveredTarget> = Vec::new();
+    let mut balances: BTreeMap<Pubkey, (u64, Option<u8>)> = BTreeMap::new();
+    let mut mints_to_fetch: BTreeSet<Pubkey> = BTreeSet::new();
+
+    // 1. SPL Token accounts with active delegates.
+    match spl_res {
+        Ok(accounts) => {
+            for (pubkey, account) in accounts {
+                match <spl_token_interface::state::Account as solana_program_pack::Pack>::unpack(
+                    &account.data,
+                ) {
+                    Ok(parsed) => {
+                        balances.insert(pubkey, (parsed.amount, None));
+                        if let Some(delegate) = Option::<Pubkey>::from(parsed.delegate) {
+                            mints_to_fetch.insert(parsed.mint);
+                            discovered.push(DiscoveredTarget {
+                                target: Target::SplDelegate { source: pubkey },
+                                witnesses: vec![parsed.owner, delegate],
+                                source: pubkey,
+                                protocol: "spl-token".into(),
+                                reported_delegate: Some(delegate.to_string()),
+                                reported_mint: Some(parsed.mint.to_string()),
+                                reported_amount: Some(parsed.delegated_amount.to_string()),
+                                decimals: None,
+                            });
+                        }
+                    }
+                    Err(_) => unread_accounts += 1,
+                }
+            }
+        }
+        Err(_) => unread_accounts += 1,
+    }
+
+    // 2. Token-2022 accounts (check delegates AND permanent delegates on their mints).
+    let mut t22_candidates: Vec<(Pubkey, TokenAccount)> = Vec::new();
+    match t22_res {
+        Ok(accounts) => {
+            for (pubkey, account) in accounts {
+                match StateWithExtensions::<TokenAccount>::unpack(&account.data) {
+                    Ok(parsed) => {
+                        balances.insert(pubkey, (parsed.base.amount, None));
+                        mints_to_fetch.insert(parsed.base.mint);
+                        t22_candidates.push((pubkey, parsed.base));
+                    }
+                    Err(_) => unread_accounts += 1,
+                }
+            }
+        }
+        Err(_) => unread_accounts += 1,
+    }
+
+    // 3. Subscriptions delegations.
+    struct SubCand {
+        delegation: Pubkey,
+        delegator: Pubkey,
+        delegatee: Pubkey,
+        payer: Pubkey,
+        plan: Option<Pubkey>,
+        mint: Option<Pubkey>,
+        amount: u64,
+    }
+    let mut sub_cands = Vec::new();
+    let mut plan_keys_to_fetch: BTreeSet<Pubkey> = BTreeSet::new();
+    match subs_res {
+        Ok(accounts) => {
+            for (pubkey, account) in accounts {
+                let data = &account.data;
+                let supported = data.len() >= 99
+                    && data[1] == 1
+                    && ((data[0] == 2 && data.len() == 187)
+                        || (data[0] == 3 && data.len() == 211)
+                        || (data[0] == 4 && data.len() == 155));
+                if !supported {
+                    unread_accounts += 1;
+                    continue;
+                }
+                let (Some(delegator), Some(delegatee), Some(payer)) = (
+                    read_pubkey(data, 3),
+                    read_pubkey(data, 35),
+                    read_pubkey(data, 67),
+                ) else {
+                    unread_accounts += 1;
+                    continue;
+                };
+                if delegator != owner {
+                    continue;
+                }
+                match data[0] {
+                    2 => {
+                        let mint = read_pubkey(data, 139);
+                        let amount = u64::from_le_bytes(data[171..179].try_into().unwrap());
+                        if let Some(m) = mint {
+                            mints_to_fetch.insert(m);
+                        }
+                        sub_cands.push(SubCand {
+                            delegation: pubkey,
+                            delegator,
+                            delegatee,
+                            payer,
+                            plan: None,
+                            mint,
+                            amount,
+                        });
+                    }
+                    3 => {
+                        let mint = read_pubkey(data, 139);
+                        let amount = u64::from_le_bytes(data[195..203].try_into().unwrap());
+                        if let Some(m) = mint {
+                            mints_to_fetch.insert(m);
+                        }
+                        sub_cands.push(SubCand {
+                            delegation: pubkey,
+                            delegator,
+                            delegatee,
+                            payer,
+                            plan: None,
+                            mint,
+                            amount,
+                        });
+                    }
+                    4 => {
+                        let amount = u64::from_le_bytes(data[107..115].try_into().unwrap());
+                        plan_keys_to_fetch.insert(delegatee);
+                        sub_cands.push(SubCand {
+                            delegation: pubkey,
+                            delegator,
+                            delegatee,
+                            payer,
+                            plan: Some(delegatee),
+                            mint: None,
+                            amount,
+                        });
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Err(_) => unread_accounts += 1,
+    }
+
+    // Fetch subscription plans if needed.
+    let plan_map = if !plan_keys_to_fetch.is_empty() {
+        let keys: Vec<Pubkey> = plan_keys_to_fetch.into_iter().collect();
+        fetch_accounts_chunked(client, &keys)
+            .await
+            .unwrap_or_default()
+    } else {
+        BTreeMap::new()
+    };
+
+    for cand in &mut sub_cands {
+        if let Some(plan_key) = cand.plan
+            && let Some(plan_acc) = plan_map.get(&plan_key)
+            && plan_acc.data.len() == 491
+            && plan_acc.data[0] == 1
+            && let Some(mint) = read_pubkey(&plan_acc.data, 43)
+        {
+            cand.mint = Some(mint);
+            mints_to_fetch.insert(mint);
+        }
+    }
+
+    // Fetch all referenced mints once to read decimals, token program owner, and permanent delegates.
+    let mint_map = if !mints_to_fetch.is_empty() {
+        let keys: Vec<Pubkey> = mints_to_fetch.into_iter().collect();
+        fetch_accounts_chunked(client, &keys)
+            .await
+            .unwrap_or_default()
+    } else {
+        BTreeMap::new()
+    };
+
+    // Update decimals on SPL discovered targets & balance map.
+    for item in &mut discovered {
+        if let Some(mint_str) = &item.reported_mint
+            && let Ok(mint_key) = mint_str.parse::<Pubkey>()
+            && let Some(mint_acc) = mint_map.get(&mint_key)
+        {
+            let (dec, _) = mint_decimals_and_perm(mint_acc);
+            item.decimals = dec;
+            if let Some(entry) = balances.get_mut(&item.source) {
+                entry.1 = dec;
+            }
+        }
+    }
+
+    // Add Token-2022 discovered targets (active delegate OR mint permanent delegate).
+    for (pubkey, base) in t22_candidates {
+        let (dec, perm) = mint_map
+            .get(&base.mint)
+            .map(mint_decimals_and_perm)
+            .unwrap_or((None, None));
+        if let Some(entry) = balances.get_mut(&pubkey) {
+            entry.1 = dec;
+        }
+        let delegate = Option::<Pubkey>::from(base.delegate);
+        if delegate.is_none() && perm.is_none() {
+            continue;
+        }
+        let mut witnesses = vec![base.owner];
+        if let Some(d) = delegate {
+            witnesses.push(d);
+        }
+        if let Some(p) = perm {
+            witnesses.push(p);
+        }
+        discovered.push(DiscoveredTarget {
+            target: Target::Token2022Delegate {
+                source: pubkey,
+                mint: base.mint,
+            },
+            witnesses,
+            source: pubkey,
+            protocol: "token-2022".into(),
+            reported_delegate: delegate.or(perm).map(|k| k.to_string()),
+            reported_mint: Some(base.mint.to_string()),
+            reported_amount: Some(base.delegated_amount.to_string()),
+            decimals: dec,
+        });
+    }
+
+    // Add Subscriptions discovered targets.
+    let subs_prog = subscriptions::DelegationAdapter.protocol().program_id;
+    for cand in sub_cands {
+        let Some(mint) = cand.mint else {
+            unread_accounts += 1;
+            continue;
+        };
+        let Some(mint_acc) = mint_map.get(&mint) else {
+            unread_accounts += 1;
+            continue;
+        };
+        let token_program = mint_acc.owner;
+        let (dec, _) = mint_decimals_and_perm(mint_acc);
+        let (authority, _) = Pubkey::find_program_address(
+            &[b"SubscriptionAuthority", cand.delegator.as_ref(), mint.as_ref()],
+            &subs_prog,
+        );
+        let (source, _) = Pubkey::find_program_address(
+            &[cand.delegator.as_ref(), token_program.as_ref(), mint.as_ref()],
+            &ASSOCIATED_TOKEN_PROGRAM_ID,
+        );
+        let mut witnesses = vec![cand.delegator, cand.payer];
+        if let Some(plan_key) = cand.plan
+            && let Some(plan_acc) = plan_map.get(&plan_key)
+            && plan_acc.data.len() == 491
+        {
+            if let Some(plan_owner) = read_pubkey(&plan_acc.data, 1) {
+                witnesses.push(plan_owner);
+            }
+            for i in 0..4 {
+                if let Some(puller) = read_pubkey(&plan_acc.data, 235 + i * 32)
+                    && puller != Pubkey::default()
+                {
+                    witnesses.push(puller);
+                }
+            }
+        } else {
+            witnesses.push(cand.delegatee);
+        }
+        discovered.push(DiscoveredTarget {
+            target: Target::Subscription {
+                delegation: cand.delegation,
+                authority,
+                source,
+                mint,
+                plan: cand.plan,
+            },
+            witnesses,
+            source: cand.delegation,
+            protocol: "subscriptions".into(),
+            reported_delegate: Some(cand.delegatee.to_string()),
+            reported_mint: Some(mint.to_string()),
+            reported_amount: Some(cand.amount.to_string()),
+            decimals: dec,
+        });
+    }
+
+    // 4. Squads V4 spending limits for this multisig.
+    match squads_res {
+        Ok(accounts) => {
+            for (pubkey, account) in accounts {
+                if account.data.len() >= 105
+                    && account.data[..8] == SQUADS_SPENDING_LIMIT_DISC
+                    && let Some(multisig) = read_pubkey(&account.data, 8)
+                {
+                    let mint = read_pubkey(&account.data, 73);
+                    let amount = u64::from_le_bytes(account.data[105..113].try_into().unwrap_or([0; 8]));
+                    discovered.push(DiscoveredTarget {
+                        target: Target::SquadsSpendingLimit {
+                            spending_limit: pubkey,
+                            multisig,
+                        },
+                        witnesses: vec![multisig],
+                        source: pubkey,
+                        protocol: "squads-v4".into(),
+                        reported_delegate: None,
+                        reported_mint: mint.map(|m| m.to_string()),
+                        reported_amount: Some(amount.to_string()),
+                        decimals: None,
+                    });
+                }
+            }
+        }
+        Err(_) => unread_accounts += 1,
+    }
+
+    let targets_discovered = discovered.len();
+    let mut runtime_warnings = Vec::new();
+    let mut authorizations = Vec::new();
+    let mut unverified = Vec::new();
+    let mut state_versions = Vec::new();
+    let mut primary_scope_id: Option<String> = None;
+    let mut observed_slot = 0u64;
+    let mut observed_unix_timestamp = 0i64;
+    let mut scopes_observed = 0usize;
+
+    if discovered.is_empty() {
+        // Still anchor the empty wallet check to a finalized Clock + epoch feature set.
+        let resp = client
+            .get_multiple_ui_accounts_with_config(
+                &[sysvar::clock::id()],
+                RpcAccountInfoConfig {
+                    encoding: Some(UiAccountEncoding::Base64),
+                    commitment: Some(client.commitment()),
+                    ..Default::default()
+                },
+            )
+            .await?;
+        let clock_account = resp
+            .value
+            .into_iter()
+            .next()
+            .flatten()
+            .and_then(|v| v.to_account())
+            .ok_or(Error::InvalidObservation("missing clock account"))?;
+        let clk = clock(&[(sysvar::clock::id(), clock_account)], resp.context.slot)
+            .map_err(|_| Error::InvalidObservation("invalid bank clock"))?;
+        observed_slot = clk.slot;
+        observed_unix_timestamp = clk.unix_timestamp;
+        let features = feature_cache
+            .observe_for_epoch(client, journal, &cluster, clk.slot, clk.epoch)
+            .await?;
+        if let Err(Error::InvalidObservation("feature unknown to the pinned runtime")) =
+            features.runtime(clk.slot)
+            && let Ok((_, warnings)) = features.runtime_lenient(clk.slot)
+        {
+            runtime_warnings.extend(warnings);
+        }
+    } else {
+        // Partition targets into catalogued (verifiable) vs uncatalogued so one uncatalogued
+        // protocol never prevents compiling verified targets in the same chunk.
+        let mut verifiable = Vec::new();
+        for item in discovered {
+            let prog = match &item.target {
+                Target::SplDelegate { .. } | Target::SplMint { .. } | Target::SplClose { .. } => {
+                    spl::DelegateAdapter.protocol().program_id
+                }
+                Target::Token2022Delegate { .. } => token2022::Token2022Adapter.protocol().program_id,
+                Target::Subscription { .. } => subscriptions::DelegationAdapter.protocol().program_id,
+                Target::SquadsSpendingLimit { .. } => squads::PROGRAM_ID,
+            };
+            if catalog.knows(&cluster, &prog) {
+                verifiable.push(item);
+            } else {
+                unverified.push(UnverifiedAuthority {
+                    source: item.source.to_string(),
+                    protocol: item.protocol,
+                    reason: "UnsupportedVersion".into(),
+                    delegate: item.reported_delegate,
+                    mint: item.reported_mint,
+                    delegated_amount: item.reported_amount,
+                    decimals: item.decimals,
+                });
+            }
+        }
+
+        let chunks = chunk_targets(verifiable);
+        for chunk in chunks {
+            let witnesses: Vec<Pubkey> = chunk
+                .iter()
+                .flat_map(|item| item.witnesses.iter().copied())
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            let targets: Vec<Target> = chunk.iter().map(|item| item.target.clone()).collect();
+            let scope = Scope {
+                cluster: cluster.clone(),
+                accounts: witnesses,
+                targets,
+                min_context_slot: None,
+            };
+            let snapshot =
+                observe_catalogued_cached(client, journal, feature_cache, scope, catalog).await?;
+            observed_slot = observed_slot.max(snapshot.observation.slot);
+            observed_unix_timestamp = snapshot.observation.unix_timestamp;
+            scopes_observed += 1;
+            let record = journal.ingest(snapshot.clone(), catalog).await?;
+            let (mut auths, mut unv) = evaluate_chunk(
+                &record,
+                catalog,
+                owner,
+                &chunk,
+                &balances,
+                &mut runtime_warnings,
+            );
+            // If a multi-target chunk failed because one individual target had an unsupported
+            // extension or malformed state, isolate the verifiable targets cleanly.
+            if auths.is_empty() && !unv.is_empty() && chunk.len() > 1 {
+                unv.clear();
+                let mut good_targets = Vec::new();
+                for item in &chunk {
+                    let single = Snapshot {
+                        observation: snapshot.observation.clone(),
+                        accounts: snapshot.accounts.clone(),
+                        targets: vec![item.target.clone()],
+                        features: snapshot.features.clone(),
+                    };
+                    let single_rec = journal.ingest(single, catalog).await?;
+                    let (mut sa, mut su) = evaluate_chunk(
+                        &single_rec,
+                        catalog,
+                        owner,
+                        std::slice::from_ref(item),
+                        &balances,
+                        &mut runtime_warnings,
+                    );
+                    if !sa.is_empty() || su.is_empty() {
+                        good_targets.push(item.target.clone());
+                        state_versions.push(single_rec.id.clone());
+                        if primary_scope_id.is_none() {
+                            primary_scope_id = single_rec.snapshot.scope_id().ok();
+                        }
+                        auths.append(&mut sa);
+                    } else {
+                        unv.append(&mut su);
+                    }
+                }
+                let _ = good_targets;
+            } else {
+                state_versions.push(record.id.clone());
+                if primary_scope_id.is_none() {
+                    primary_scope_id = record.snapshot.scope_id().ok();
+                }
+            }
+            authorizations.append(&mut auths);
+            unverified.append(&mut unv);
+        }
+    }
+
+    let targets_unverified = unverified.len();
+    let targets_verified = targets_discovered.saturating_sub(targets_unverified);
+    let state_version = state_versions.first().cloned();
+
+    Ok(WalletInspection {
+        state_version,
+        scope_id: primary_scope_id,
+        state_versions,
+        cluster,
+        slot: observed_slot,
+        unix_timestamp: observed_unix_timestamp,
+        coverage: InspectionCoverage {
+            complete: unread_accounts == 0 && targets_unverified == 0 && runtime_warnings.is_empty(),
+            protocols_checked,
+            scopes_observed,
+            targets_discovered,
+            targets_verified,
+            targets_unverified,
+            unread_accounts,
+        },
+        runtime_warnings,
+        authorizations,
+        unverified,
+    })
 }

@@ -17,11 +17,18 @@ use spl_token_2022_interface::{
 };
 
 /// Account extensions the transfer and revoke paths never consult (token-2022 11.1.0
-/// `process_transfer`, `process_revoke`). Anything else on the account is unsupported.
+/// `process_transfer`, `process_revoke`). Anything else on the account is unsupported in strict mode.
 const ACCOUNT_EXTENSIONS: [ExtensionType; 1] = [ExtensionType::ImmutableOwner];
+/// Additional companion account extensions tolerated in explicit read-only partial observability mode.
+const PARTIAL_ACCOUNT_EXTENSIONS: [ExtensionType; 4] = [
+    ExtensionType::ImmutableOwner,
+    ExtensionType::TransferFeeAmount,
+    ExtensionType::TransferHookAccount,
+    ExtensionType::PausableAccount,
+];
 /// Mint extensions that carry data only, plus the permanent delegate, which is modelled below.
 /// Transfer fees, hooks, pausing, confidential transfers and non-transferability change what a
-/// delegate can move, so they remain unsupported.
+/// delegate can move, so they remain unsupported in strict mode.
 const MINT_EXTENSIONS: [ExtensionType; 8] = [
     ExtensionType::PermanentDelegate,
     ExtensionType::MetadataPointer,
@@ -31,6 +38,15 @@ const MINT_EXTENSIONS: [ExtensionType; 8] = [
     ExtensionType::TokenGroup,
     ExtensionType::TokenGroupMember,
     ExtensionType::MintCloseAuthority,
+];
+/// Mint extensions accepted only in explicit read-only partial observability mode
+/// (`Token2022PartialAdapter`). Active delegates and permanent delegates are emitted with
+/// `Observability::Partial`, while `actions()` and `diff_transaction()` stay strictly fail-closed.
+pub const PARTIAL_MINT_EXTENSIONS: [ExtensionType; 4] = [
+    ExtensionType::TransferFeeConfig,
+    ExtensionType::TransferHook,
+    ExtensionType::Pausable,
+    ExtensionType::DefaultAccountState,
 ];
 
 /// Token-2022 reads a delegate as M-of-N signers when an account of exactly multisig size is
@@ -74,12 +90,21 @@ pub const UPGRADED_PROGRAM_VERSION: &str =
 
 pub struct Token2022Adapter;
 
+/// Explicit partial read-only Token-2022 observability adapter.
+/// Surfaces active delegates and permanent delegates on mints carrying `TransferFeeConfig`,
+/// `TransferHook`, `Pausable`, or `DefaultAccountState` with `Observability::Partial`, while
+/// keeping `actions()` and `diff_transaction()` strictly fail-closed on non-allowlisted extensions.
+pub struct Token2022PartialAdapter;
+
 pub struct State {
     pub source: AuthorityState,
     pub mint: (Pubkey, Account),
 }
 
-fn decode(state: &State) -> Result<(TokenAccount, Option<Pubkey>), Error> {
+fn decode_with_mode(
+    state: &State,
+    allow_partial: bool,
+) -> Result<(TokenAccount, Option<Pubkey>, Observability), Error> {
     if state.source.account.owner != spl_token_2022_interface::id()
         || state.source.account.executable
     {
@@ -87,13 +112,18 @@ fn decode(state: &State) -> Result<(TokenAccount, Option<Pubkey>), Error> {
     }
     let account = StateWithExtensions::<TokenAccount>::unpack(&state.source.account.data)
         .map_err(|error| Error::InvalidState(error.to_string()))?;
-    let extensions = account
+    let account_extensions = account
         .get_extension_types()
         .map_err(|error| Error::InvalidState(error.to_string()))?;
-    if extensions
-        .iter()
-        .any(|extension| !ACCOUNT_EXTENSIONS.contains(extension))
-    {
+    let mut partial = false;
+    for extension in &account_extensions {
+        if ACCOUNT_EXTENSIONS.contains(extension) {
+            continue;
+        }
+        if allow_partial && PARTIAL_ACCOUNT_EXTENSIONS.contains(extension) {
+            partial = true;
+            continue;
+        }
         return Err(Error::UnsupportedOperation);
     }
     if state.mint.0 != account.base.mint {
@@ -110,10 +140,14 @@ fn decode(state: &State) -> Result<(TokenAccount, Option<Pubkey>), Error> {
     let extensions = mint
         .get_extension_types()
         .map_err(|error| Error::InvalidState(error.to_string()))?;
-    if extensions
-        .iter()
-        .any(|extension| !MINT_EXTENSIONS.contains(extension))
-    {
+    for extension in &extensions {
+        if MINT_EXTENSIONS.contains(extension) {
+            continue;
+        }
+        if allow_partial && PARTIAL_MINT_EXTENSIONS.contains(extension) {
+            partial = true;
+            continue;
+        }
         return Err(Error::UnsupportedOperation);
     }
     if extensions
@@ -135,7 +169,17 @@ fn decode(state: &State) -> Result<(TokenAccount, Option<Pubkey>), Error> {
     if permanent.is_some() && permanent == Option::<Pubkey>::from(account.base.delegate) {
         return Err(Error::UnsupportedOperation);
     }
-    Ok((account.base, permanent))
+    let observability = if partial {
+        Observability::Partial
+    } else {
+        Observability::Exact
+    };
+    Ok((account.base, permanent, observability))
+}
+
+fn decode(state: &State) -> Result<(TokenAccount, Option<Pubkey>), Error> {
+    let (account, permanent, _) = decode_with_mode(state, false)?;
+    Ok((account, permanent))
 }
 
 fn revoke(state: &State, signer: Pubkey) -> Result<Instruction, Error> {
@@ -153,6 +197,90 @@ fn revoke(state: &State, signer: Pubkey) -> Result<Instruction, Error> {
         &[],
     )
     .map_err(|error| Error::InvalidState(error.to_string()))
+}
+
+fn compile_with_mode(
+    state: &State,
+    context: &Context,
+    allow_partial: bool,
+) -> Result<Vec<Authorization>, Error> {
+    let (account, permanent, observability) = decode_with_mode(state, allow_partial)?;
+    let mint = Resource {
+        namespace: "solana:mint".into(),
+        id: account.mint.to_string(),
+    };
+    let mut authorizations = Vec::new();
+    for (role, principal) in [
+        ("delegate", Option::<Pubkey>::from(account.delegate)),
+        ("permanent-delegate", permanent),
+    ] {
+        let Some(principal) = principal else { continue };
+        check_delegate(&state.source, principal)?;
+        let cumulative = role == "delegate";
+        authorizations.push(Authorization {
+            schema_version: SCHEMA_VERSION.into(),
+            id: format!(
+                "{}:{}:{role}:spend",
+                context.program_id,
+                if cumulative {
+                    state.source.address
+                } else {
+                    account.mint
+                }
+            ),
+            subject: if cumulative {
+                Subject::Identity(account.owner.to_string())
+            } else {
+                Subject::Resource(mint.clone())
+            },
+            principal: Principal::Identity(principal.to_string()),
+            resource: Resource {
+                namespace: if cumulative {
+                    "solana:token-account"
+                } else {
+                    "solana:mint-token-accounts"
+                }
+                .into(),
+                id: if cumulative {
+                    state.source.address
+                } else {
+                    account.mint
+                }
+                .to_string(),
+            },
+            capability: Capability::Spend,
+            constraints: if cumulative {
+                ConstraintExpr::Constraint(Constraint::AmountAtMost {
+                    asset: mint.clone(),
+                    amount: account.delegated_amount,
+                })
+            } else {
+                ConstraintExpr::True
+            },
+            usage: if cumulative {
+                UsageSemantics::Cumulative {
+                    remaining: Some(account.delegated_amount),
+                }
+            } else {
+                UsageSemantics::Unlimited
+            },
+            lifecycle: if cumulative && account.is_frozen() {
+                Lifecycle::Suspended
+            } else {
+                Lifecycle::Active {
+                    valid_from: None,
+                    valid_until: None,
+                }
+            },
+            delegability: Delegability::Unknown,
+            authority_kind: AuthorityKind::Direct,
+            enforcement: Enforcement::Native,
+            observability: observability.clone(),
+            evidence: context.evidence.clone(),
+            native_context: context.native.clone(),
+        });
+    }
+    Ok(authorizations)
 }
 
 impl Adapter for Token2022Adapter {
@@ -192,7 +320,7 @@ impl Adapter for Token2022Adapter {
                 }
             }
         }
-        if let Ok((_, Some(permanent))) = decode(state) {
+        if let Ok((_, Some(permanent), _)) = decode_with_mode(state, true) {
             if !accounts.contains(&permanent) {
                 accounts.push(permanent);
             }
@@ -204,83 +332,7 @@ impl Adapter for Token2022Adapter {
     }
 
     fn compile_state(&self, state: &State, context: &Context) -> Result<Vec<Authorization>, Error> {
-        let (account, permanent) = decode(state)?;
-        let mint = Resource {
-            namespace: "solana:mint".into(),
-            id: account.mint.to_string(),
-        };
-        let mut authorizations = Vec::new();
-        for (role, principal) in [
-            ("delegate", Option::<Pubkey>::from(account.delegate)),
-            ("permanent-delegate", permanent),
-        ] {
-            let Some(principal) = principal else { continue };
-            check_delegate(&state.source, principal)?;
-            let cumulative = role == "delegate";
-            authorizations.push(Authorization {
-                schema_version: SCHEMA_VERSION.into(),
-                id: format!(
-                    "{}:{}:{role}:spend",
-                    context.program_id,
-                    if cumulative {
-                        state.source.address
-                    } else {
-                        account.mint
-                    }
-                ),
-                subject: if cumulative {
-                    Subject::Identity(account.owner.to_string())
-                } else {
-                    Subject::Resource(mint.clone())
-                },
-                principal: Principal::Identity(principal.to_string()),
-                resource: Resource {
-                    namespace: if cumulative {
-                        "solana:token-account"
-                    } else {
-                        "solana:mint-token-accounts"
-                    }
-                    .into(),
-                    id: if cumulative {
-                        state.source.address
-                    } else {
-                        account.mint
-                    }
-                    .to_string(),
-                },
-                capability: Capability::Spend,
-                constraints: if cumulative {
-                    ConstraintExpr::Constraint(Constraint::AmountAtMost {
-                        asset: mint.clone(),
-                        amount: account.delegated_amount,
-                    })
-                } else {
-                    ConstraintExpr::True
-                },
-                usage: if cumulative {
-                    UsageSemantics::Cumulative {
-                        remaining: Some(account.delegated_amount),
-                    }
-                } else {
-                    UsageSemantics::Unlimited
-                },
-                lifecycle: if cumulative && account.is_frozen() {
-                    Lifecycle::Suspended
-                } else {
-                    Lifecycle::Active {
-                        valid_from: None,
-                        valid_until: None,
-                    }
-                },
-                delegability: Delegability::Unknown,
-                authority_kind: AuthorityKind::Direct,
-                enforcement: Enforcement::Native,
-                observability: Observability::Exact,
-                evidence: context.evidence.clone(),
-                native_context: context.native.clone(),
-            });
-        }
-        Ok(authorizations)
+        compile_with_mode(state, context, false)
     }
 
     fn diff_transaction(
@@ -356,5 +408,48 @@ impl Adapter for Token2022Adapter {
             });
         }
         Ok(actions)
+    }
+}
+
+impl Adapter for Token2022PartialAdapter {
+    type State = State;
+
+    fn protocol(&self) -> Protocol {
+        Token2022Adapter.protocol()
+    }
+
+    fn supports(&self, native: &NativeContext) -> bool {
+        Token2022Adapter.supports(native)
+    }
+
+    fn source_requirements(&self, state: &State) -> SourceRequirements {
+        Token2022Adapter.source_requirements(state)
+    }
+
+    fn compile_state(&self, state: &State, context: &Context) -> Result<Vec<Authorization>, Error> {
+        compile_with_mode(state, context, true)
+    }
+
+    fn diff_transaction(
+        &self,
+        instructions: &[Instruction],
+        state: &State,
+        context: &Context,
+    ) -> Result<Vec<AuthorizationChange>, Error> {
+        // Strictly fail-closed: non-allowlisted extensions never produce executable diffs.
+        Token2022Adapter.diff_transaction(instructions, state, context)
+    }
+
+    fn actions(
+        &self,
+        authorization: &Authorization,
+        state: &State,
+        context: &Context,
+    ) -> Result<Vec<Action>, Error> {
+        // Strictly fail-closed: partial observability never authorizes executable actions.
+        if authorization.observability != Observability::Exact {
+            return Err(Error::UnsupportedOperation);
+        }
+        Token2022Adapter.actions(authorization, state, context)
     }
 }
