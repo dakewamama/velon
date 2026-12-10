@@ -16,6 +16,8 @@ export {
   type InspectedAuthorization,
   type UnverifiedAuthority,
   type InspectionCoverage,
+  type StakeBunkerPosture,
+  type StakeBunkerView,
   type WalletInspection,
   type DiffSummaryEntry,
   type DiffResponse,

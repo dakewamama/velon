@@ -9,7 +9,8 @@ use axum::{
 use base64::{Engine, engine::general_purpose::STANDARD};
 use cataloger::{Catalog, ProgramVersion};
 use catalyst_sdk::{
-    self as sdk, ActionKind, Adapter, Error as AdapterError, spl, squads, subscriptions, token2022,
+    self as sdk, ActionKind, Adapter, Error as AdapterError, spl, squads, stake, subscriptions,
+    token2022,
 };
 use mollusk_svm::{Mollusk, program::ProgramCache};
 use serde::{Deserialize, Serialize};
@@ -261,6 +262,10 @@ impl Scope {
                     keys.extend([*spending_limit, *multisig]);
                     keys.insert(squads::SpendingLimitAdapter.protocol().program_id);
                 }
+                Target::StakeAccount { stake } => {
+                    keys.insert(*stake);
+                    keys.insert(stake::PROGRAM_ID);
+                }
             }
         }
         for program in [
@@ -268,6 +273,7 @@ impl Scope {
             token2022::Token2022Adapter.protocol().program_id,
             subscriptions::DelegationAdapter.protocol().program_id,
             squads::SpendingLimitAdapter.protocol().program_id,
+            stake::PROGRAM_ID,
         ] {
             if keys.contains(&program) && verifiable(&program) {
                 keys.insert(get_program_data_address(&program));
@@ -763,7 +769,8 @@ impl Token {
                 Target::Subscription { delegation, .. } => *delegation == source,
                 Target::SplMint { .. }
                 | Target::SplClose { .. }
-                | Target::SquadsSpendingLimit { .. } => false,
+                | Target::SquadsSpendingLimit { .. }
+                | Target::StakeAccount { .. } => false,
             })
             .cloned()
             .ok_or(AdapterError::UnsupportedOperation)?;
@@ -818,7 +825,8 @@ impl Token {
             }
             Target::SplMint { .. }
             | Target::SplClose { .. }
-            | Target::SquadsSpendingLimit { .. } => {
+            | Target::SquadsSpendingLimit { .. }
+            | Target::StakeAccount { .. } => {
                 return Err(AdapterError::UnsupportedOperation.into());
             }
         }
@@ -2262,6 +2270,45 @@ pub struct InspectionCoverage {
     pub unread_accounts: usize,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StakeBunkerView {
+    pub stake_account: String,
+    pub posture: String,
+    pub staker: String,
+    pub withdrawer: String,
+    pub custodian: String,
+    pub delegated_lamports: u64,
+    pub lockup_in_force: bool,
+    pub lockup_unix_timestamp: i64,
+    pub lockup_epoch: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub seconds_remaining: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub epochs_remaining: Option<u64>,
+    pub custodian_is_eoa: bool,
+    pub reasons: Vec<String>,
+}
+
+impl From<stake::BunkerAssessment> for StakeBunkerView {
+    fn from(a: stake::BunkerAssessment) -> Self {
+        Self {
+            stake_account: a.stake_account.to_string(),
+            posture: a.posture.as_str().into(),
+            staker: a.staker.to_string(),
+            withdrawer: a.withdrawer.to_string(),
+            custodian: a.custodian.to_string(),
+            delegated_lamports: a.delegated_lamports,
+            lockup_in_force: a.lockup_in_force,
+            lockup_unix_timestamp: a.lockup_unix_timestamp,
+            lockup_epoch: a.lockup_epoch,
+            seconds_remaining: a.seconds_remaining,
+            epochs_remaining: a.epochs_remaining,
+            custodian_is_eoa: a.custodian_is_eoa,
+            reasons: a.reasons,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct WalletInspection {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2276,6 +2323,8 @@ pub struct WalletInspection {
     pub runtime_warnings: Vec<String>,
     pub authorizations: Vec<InspectedAuthorization>,
     pub unverified: Vec<UnverifiedAuthority>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stake_postures: Vec<StakeBunkerView>,
 }
 
 struct DiscoveredTarget {
@@ -2432,6 +2481,9 @@ fn chunk_targets(items: Vec<DiscoveredTarget>) -> Vec<Vec<DiscoveredTarget>> {
                 multisig,
             } => {
                 needed.extend([*spending_limit, *multisig]);
+            }
+            Target::StakeAccount { stake } => {
+                needed.insert(*stake);
             }
             _ => {}
         }
@@ -2594,6 +2646,7 @@ pub async fn observe_wallet_in_process(
     let want_t22 = want("token-2022");
     let want_subs = want("subscriptions");
     let want_squads = want("squads-v4");
+    let want_stake = want("stake");
 
     let mut protocols_checked = Vec::new();
     if want_spl {
@@ -2607,6 +2660,9 @@ pub async fn observe_wallet_in_process(
     }
     if want_squads {
         protocols_checked.push("squads-v4".into());
+    }
+    if want_stake {
+        protocols_checked.push("stake".into());
     }
 
     let spl_fut = async {
@@ -2657,8 +2713,86 @@ pub async fn observe_wallet_in_process(
         }
     };
 
-    let (genesis_res, spl_res, t22_res, subs_res, squads_res) =
-        tokio::join!(client.get_genesis_hash(), spl_fut, t22_fut, subs_fut, squads_fut);
+    let stake_staker_fut = async {
+        if want_stake {
+            get_program_accounts_filtered(
+                client,
+                stake::PROGRAM_ID,
+                vec![
+                    serde_json::json!({ "dataSize": stake::STAKE_ACCOUNT_SIZE }),
+                    serde_json::json!({
+                        "memcmp": {
+                            "offset": stake::STAKER_OFFSET,
+                            "bytes": owner.to_string(),
+                        }
+                    }),
+                ],
+            )
+            .await
+        } else {
+            Ok(Vec::new())
+        }
+    };
+    let stake_withdrawer_fut = async {
+        if want_stake {
+            get_program_accounts_filtered(
+                client,
+                stake::PROGRAM_ID,
+                vec![
+                    serde_json::json!({ "dataSize": stake::STAKE_ACCOUNT_SIZE }),
+                    serde_json::json!({
+                        "memcmp": {
+                            "offset": stake::WITHDRAWER_OFFSET,
+                            "bytes": owner.to_string(),
+                        }
+                    }),
+                ],
+            )
+            .await
+        } else {
+            Ok(Vec::new())
+        }
+    };
+    let stake_custodian_fut = async {
+        if want_stake {
+            get_program_accounts_filtered(
+                client,
+                stake::PROGRAM_ID,
+                vec![
+                    serde_json::json!({ "dataSize": stake::STAKE_ACCOUNT_SIZE }),
+                    serde_json::json!({
+                        "memcmp": {
+                            "offset": stake::CUSTODIAN_OFFSET,
+                            "bytes": owner.to_string(),
+                        }
+                    }),
+                ],
+            )
+            .await
+        } else {
+            Ok(Vec::new())
+        }
+    };
+
+    let (
+        genesis_res,
+        spl_res,
+        t22_res,
+        subs_res,
+        squads_res,
+        stake_staker_res,
+        stake_withdrawer_res,
+        stake_custodian_res,
+    ) = tokio::join!(
+        client.get_genesis_hash(),
+        spl_fut,
+        t22_fut,
+        subs_fut,
+        squads_fut,
+        stake_staker_fut,
+        stake_withdrawer_fut,
+        stake_custodian_fut
+    );
     let cluster = genesis_res?.to_string();
 
     let mut unread_accounts = 0usize;
@@ -2970,10 +3104,54 @@ pub async fn observe_wallet_in_process(
         Err(_) => unread_accounts += 1,
     }
 
+    // 5. Native Stake Accounts discovered across staker (12), withdrawer (44), and custodian (92).
+    let mut stake_accounts: BTreeMap<Pubkey, Account> = BTreeMap::new();
+    for res in [stake_staker_res, stake_withdrawer_res, stake_custodian_res] {
+        match res {
+            Ok(accounts) => {
+                for (pubkey, account) in accounts {
+                    stake_accounts.entry(pubkey).or_insert(account);
+                }
+            }
+            Err(_) => unread_accounts += 1,
+        }
+    }
+    for (stake_pubkey, account) in stake_accounts {
+        match stake::decode_account(&account) {
+            Ok(stake::DecodedStakeState::Active(meta)) => {
+                let mut witnesses = vec![meta.withdrawer];
+                if meta.lockup.custodian != Pubkey::default()
+                    && !witnesses.contains(&meta.lockup.custodian)
+                {
+                    witnesses.push(meta.lockup.custodian);
+                }
+                let lamports = meta
+                    .delegation
+                    .as_ref()
+                    .map_or(account.lamports, |d| d.stake);
+                discovered.push(DiscoveredTarget {
+                    target: Target::StakeAccount {
+                        stake: stake_pubkey,
+                    },
+                    witnesses,
+                    source: stake_pubkey,
+                    protocol: "stake".into(),
+                    reported_delegate: Some(meta.withdrawer.to_string()),
+                    reported_mint: None,
+                    reported_amount: Some(lamports.to_string()),
+                    decimals: Some(9),
+                });
+            }
+            Ok(stake::DecodedStakeState::Uninitialized) => {}
+            Err(_) => unread_accounts += 1,
+        }
+    }
+
     let targets_discovered = discovered.len();
     let mut runtime_warnings = Vec::new();
     let mut authorizations = Vec::new();
     let mut unverified = Vec::new();
+    let mut stake_postures: Vec<StakeBunkerView> = Vec::new();
     let mut state_versions = Vec::new();
     let mut primary_scope_id: Option<String> = None;
     let mut observed_slot = 0u64;
@@ -3024,6 +3202,7 @@ pub async fn observe_wallet_in_process(
                 Target::Token2022Delegate { .. } => token2022::Token2022Adapter.protocol().program_id,
                 Target::Subscription { .. } => subscriptions::DelegationAdapter.protocol().program_id,
                 Target::SquadsSpendingLimit { .. } => squads::PROGRAM_ID,
+                Target::StakeAccount { .. } => stake::PROGRAM_ID,
             };
             if catalog.knows(&cluster, &prog) {
                 verifiable.push(item);
@@ -3096,6 +3275,13 @@ pub async fn observe_wallet_in_process(
                         if primary_scope_id.is_none() {
                             primary_scope_id = single_rec.snapshot.scope_id().ok();
                         }
+                        for assessment in crate::stake_bunker_assessments(
+                            &single_rec.snapshot,
+                            stake::DEFAULT_WARNING_WINDOW_SECONDS,
+                            stake::DEFAULT_WARNING_WINDOW_EPOCHS,
+                        ) {
+                            stake_postures.push(assessment.into());
+                        }
                         auths.append(&mut sa);
                     } else {
                         unv.append(&mut su);
@@ -3106,6 +3292,13 @@ pub async fn observe_wallet_in_process(
                 state_versions.push(record.id.clone());
                 if primary_scope_id.is_none() {
                     primary_scope_id = record.snapshot.scope_id().ok();
+                }
+                for assessment in crate::stake_bunker_assessments(
+                    &record.snapshot,
+                    stake::DEFAULT_WARNING_WINDOW_SECONDS,
+                    stake::DEFAULT_WARNING_WINDOW_EPOCHS,
+                ) {
+                    stake_postures.push(assessment.into());
                 }
             }
             authorizations.append(&mut auths);
@@ -3136,5 +3329,6 @@ pub async fn observe_wallet_in_process(
         runtime_warnings,
         authorizations,
         unverified,
+        stake_postures,
     })
 }

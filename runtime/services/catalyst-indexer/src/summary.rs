@@ -533,6 +533,24 @@ pub fn sentence(grant: &Authorization, facts: &Facts) -> String {
         }
         _ => String::new(),
     };
+    if grant.resource.namespace == "solana:stake-account" {
+        let stake_id = short(&grant.resource.id);
+        let action = match grant.capability {
+            Capability::Spend => format!("withdraw staked SOL from stake account {stake_id}"),
+            Capability::Execute => format!("delegate or manage stake on stake account {stake_id}"),
+            Capability::ModifyAuthority => {
+                if grant.id.ends_with(":lockup:modify") || grant.id.ends_with(":lockup:unlocked:modify") {
+                    format!("modify the lockup custody on stake account {stake_id}")
+                } else if grant.id.ends_with(":staker:modify") {
+                    format!("rotate the staker authority on stake account {stake_id}")
+                } else {
+                    format!("rotate the withdrawer authority on stake account {stake_id}")
+                }
+            }
+            _ => format!("act on stake account {stake_id}"),
+        };
+        return format!("{holder} {can} {action}{}{}.", state.starting, state.ending);
+    }
     let wide = grant.resource.namespace == "solana:mint-token-accounts";
     let act = if wide {
         format!(
@@ -588,6 +606,14 @@ pub fn sentence(grant: &Authorization, facts: &Facts) -> String {
 
 /// Concise allowance cell (`app/src/plain.ts::allowance`).
 pub fn allowance(grant: &Authorization, token: Option<&TokenMeta>) -> String {
+    if grant.resource.namespace == "solana:stake-account" {
+        return match grant.capability {
+            Capability::Spend => "Full stake balance".into(),
+            Capability::Execute => "Stake delegation".into(),
+            Capability::ModifyAuthority => "Authority control".into(),
+            _ => "Set by rules, see details".into(),
+        };
+    }
     let Some(limit) = limit_of(grant) else {
         return "Set by rules, see details".into();
     };

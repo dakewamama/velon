@@ -105,6 +105,29 @@ export interface InspectionCoverage {
   unread_accounts: number;
 }
 
+export type StakeBunkerPosture =
+  | "intact"
+  | "expiring_soon"
+  | "expired"
+  | "weak_custodian"
+  | "unlocked";
+
+export interface StakeBunkerView {
+  stake_account: string;
+  posture: StakeBunkerPosture;
+  staker: string;
+  withdrawer: string;
+  custodian: string;
+  delegated_lamports: number;
+  lockup_in_force: boolean;
+  lockup_unix_timestamp: number;
+  lockup_epoch: number;
+  seconds_remaining?: number;
+  epochs_remaining?: number;
+  custodian_is_eoa: boolean;
+  reasons: string[];
+}
+
 export interface WalletInspection {
   state_version?: string;
   scope_id?: string;
@@ -116,6 +139,7 @@ export interface WalletInspection {
   runtime_warnings: string[];
   authorizations: InspectedAuthorization[];
   unverified: UnverifiedAuthority[];
+  stake_postures?: StakeBunkerView[];
 }
 
 export interface DiffSummaryEntry {

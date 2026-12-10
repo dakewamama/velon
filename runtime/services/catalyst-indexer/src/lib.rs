@@ -9,15 +9,16 @@ use axum::{
     routing::get,
 };
 use cataloger::{Catalog, ProgramVersion};
-use catalyst_sdk::{self as sdk, Adapter, Context, spl, squads, subscriptions, token2022};
+use catalyst_sdk::{self as sdk, Adapter, Context, spl, squads, stake, subscriptions, token2022};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use solana_account::Account;
+use solana_clock::Clock;
 use solana_loader_v3_interface::state::UpgradeableLoaderState;
 use solana_program_pack::Pack;
 use solana_pubkey::Pubkey;
 use solana_rpc_client_api::response::{Response, RpcSimulateTransactionResult};
-use solana_sdk_ids::bpf_loader_upgradeable;
+use solana_sdk_ids::{bpf_loader_upgradeable, sysvar};
 use spl_token_interface::state::Account as TokenAccount;
 use sqlx::{SqlitePool, sqlite::SqliteConnectOptions};
 use std::{
@@ -97,6 +98,10 @@ pub enum Target {
         spending_limit: Pubkey,
         multisig: Pubkey,
     },
+    /// A native Solana Stake Program account (`StakeStateV2`, 200 bytes).
+    StakeAccount {
+        stake: Pubkey,
+    },
 }
 
 impl Target {
@@ -110,6 +115,7 @@ impl Target {
             Self::SquadsSpendingLimit { spending_limit, .. } => {
                 format!("squads-spending-limit:{spending_limit}")
             }
+            Self::StakeAccount { stake } => format!("stake:{stake}"),
         }
     }
 }
@@ -445,6 +451,66 @@ fn squads_state(
     })
 }
 
+pub fn stake_state(snapshot: &Snapshot, stake: Pubkey) -> Result<stake::State, sdk::Error> {
+    let find_account = |key: Pubkey| {
+        snapshot
+            .accounts
+            .iter()
+            .find(|(address, _)| *address == key)
+            .map(|(_, account)| account.clone())
+    };
+    let account = find_account(stake).ok_or(sdk::Error::InsufficientEvidence)?;
+    let (clock_epoch, clock_unix_timestamp) = if let Some(clock_acc) = find_account(sysvar::clock::id())
+    {
+        let clk: Clock = bincode::deserialize(&clock_acc.data)
+            .map_err(|_| sdk::Error::InvalidState("clock data".into()))?;
+        if clk.slot != snapshot.observation.slot {
+            return Err(sdk::Error::InvalidState(
+                "clock/context slot mismatch".into(),
+            ));
+        }
+        (clk.epoch, clk.unix_timestamp)
+    } else if snapshot.observation.origin == Origin::Fixture {
+        (0, snapshot.observation.unix_timestamp)
+    } else {
+        return Err(sdk::Error::InsufficientEvidence);
+    };
+    let (custodian_account, withdrawer_account) = match stake::decode_account(&account)? {
+        stake::DecodedStakeState::Active(meta) => (
+            find_account(meta.lockup.custodian),
+            find_account(meta.withdrawer),
+        ),
+        stake::DecodedStakeState::Uninitialized => (None, None),
+    };
+    Ok(stake::State {
+        address: stake,
+        account,
+        clock_epoch,
+        clock_unix_timestamp,
+        custodian_account,
+        withdrawer_account,
+    })
+}
+
+/// Deterministic Quantum Bunker Mode assessments for every `Target::StakeAccount` inside a snapshot.
+pub fn stake_bunker_assessments(
+    snapshot: &Snapshot,
+    warning_window_seconds: i64,
+    warning_window_epochs: u64,
+) -> Vec<stake::BunkerAssessment> {
+    let mut assessments = Vec::new();
+    for target in &snapshot.targets {
+        if let Target::StakeAccount { stake } = target
+            && let Ok(state) = stake_state(snapshot, *stake)
+            && let Ok(assessment) =
+                stake::assess_bunker(&state, warning_window_seconds, warning_window_epochs)
+        {
+            assessments.push(assessment);
+        }
+    }
+    assessments
+}
+
 fn compile(snapshot: &Snapshot, catalog: &Catalog, id: &str) -> (Vec<ProgramVersion>, Projection) {
     compile_inner(snapshot, catalog, id, None)
 }
@@ -645,6 +711,22 @@ fn compile_inner(
                         return Err(sdk::Error::UnsupportedVersion);
                     }
                     let state = squads_state(snapshot, *spending_limit, *multisig)?;
+                    sdk::compile_state(&adapter, &state, &context)?
+                }
+                Target::StakeAccount { stake } => {
+                    let adapter = stake::StakeAccountAdapter;
+                    let context = context_with_mode(
+                        adapter.protocol().program_id,
+                        snapshot,
+                        catalog,
+                        id,
+                        &mut versions,
+                        lenient_features,
+                    )?;
+                    if !adapter.supports(&context.native) {
+                        return Err(sdk::Error::UnsupportedVersion);
+                    }
+                    let state = stake_state(snapshot, *stake)?;
                     sdk::compile_state(&adapter, &state, &context)?
                 }
             };

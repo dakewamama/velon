@@ -6,6 +6,7 @@ use solana_pubkey::Pubkey;
 
 pub mod spl;
 pub mod squads;
+pub mod stake;
 pub mod subscriptions;
 pub mod token2022;
 

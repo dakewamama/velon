@@ -1401,21 +1401,28 @@ pub async fn poll_monitor_once(
     let new_snapshot_id = inspection.state_version.clone();
     let new_slot = inspection.slot;
 
+    let prev_record = if let Some(prev_id) = &monitor.last_snapshot_id {
+        state.journal.replay(prev_id).await.ok()
+    } else {
+        None
+    };
+
     if let Some(prev_id) = &monitor.last_snapshot_id {
         if new_snapshot_id.as_deref() != Some(prev_id.as_str()) {
-            let changes = match (&new_snapshot_id, state.journal.replay(prev_id).await) {
-                (Some(after_id), Ok(before_rec)) => {
+            let changes = match (&new_snapshot_id, prev_record.as_ref()) {
+                (Some(after_id), Some(before_rec)) => {
                     if let Ok(after_rec) = state.journal.replay(after_id).await {
-                        diff_wallet_records(&before_rec, &after_rec).unwrap_or_default()
+                        diff_wallet_records(before_rec, &after_rec).unwrap_or_default()
                     } else {
                         Vec::new()
                     }
                 }
                 // All delegations cleared -> every grant in `before_rec` was removed.
-                (None, Ok(before_rec)) => {
-                    if let crate::Projection::Compiled { authorizations } = before_rec.projection {
+                (None, Some(before_rec)) => {
+                    if let crate::Projection::Compiled { authorizations } = &before_rec.projection {
                         authorizations
-                            .into_iter()
+                            .iter()
+                            .cloned()
                             .map(|a| AuthorizationChange::Removed {
                                 authorization: Box::new(a),
                             })
@@ -1448,6 +1455,51 @@ pub async fn poll_monitor_once(
                 )
                 .await?;
                 emitted.push(alert);
+            }
+        }
+
+        // Quantum Bunker Mode transition alerts (`stake.bunker_expiring`, `stake.bunker_expired`).
+        if !inspection.stake_postures.is_empty() {
+            let prev_postures: BTreeMap<String, String> = prev_record
+                .as_ref()
+                .map(|rec| {
+                    crate::stake_bunker_assessments(
+                        &rec.snapshot,
+                        catalyst_sdk::stake::DEFAULT_WARNING_WINDOW_SECONDS,
+                        catalyst_sdk::stake::DEFAULT_WARNING_WINDOW_EPOCHS,
+                    )
+                    .into_iter()
+                    .map(|a| (a.stake_account.to_string(), a.posture.as_str().to_owned()))
+                    .collect()
+                })
+                .unwrap_or_default();
+            for posture in &inspection.stake_postures {
+                let prev_state = prev_postures.get(&posture.stake_account).map(String::as_str);
+                let alert_kind = match posture.posture.as_str() {
+                    "expiring_soon" if prev_state != Some("expiring_soon") => {
+                        Some("stake.bunker_expiring")
+                    }
+                    "expired" if prev_state != Some("expired") => Some("stake.bunker_expired"),
+                    _ => None,
+                };
+                if let Some(kind) = alert_kind {
+                    let alert = enqueue_and_deliver_alert(
+                        &state.journal,
+                        http,
+                        monitor,
+                        kind,
+                        Some(prev_id.as_str()),
+                        new_snapshot_id.as_deref(),
+                        serde_json::json!({
+                            "stake_account": posture.stake_account,
+                            "previous_posture": prev_state,
+                            "posture": posture,
+                            "slot": new_slot,
+                        }),
+                    )
+                    .await?;
+                    emitted.push(alert);
+                }
             }
         }
     } else if monitor.last_slot.is_some() && !inspection.authorizations.is_empty() {
