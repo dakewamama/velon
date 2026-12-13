@@ -240,6 +240,36 @@ export const VELON_MCP_TOOLS: readonly McpToolDefinition[] = [
       additionalProperties: false,
     },
   },
+  {
+    name: "velon_panic_revoke_wallet",
+    description:
+      "One-slot atomic panic kill-switch: packs all revocable SPL Token and Token-2022 delegates for a wallet into dual-verified (local Agave Mollusk SVM + RPC execution agreement) batch revoke transaction(s). When execute=true and a headless signer + RPC are configured, signs exact reviewed bytes, submits, and verifies all delegates are cleared on-chain.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        wallet: {
+          type: "string",
+          description: "Base58 Solana wallet address to emergency-revoke.",
+        },
+        state_versions: {
+          type: "array",
+          items: { type: "string" },
+          description: "Optional snapshot state_versions from velon_inspect_wallet_exposure.",
+        },
+        sources: {
+          type: "array",
+          items: { type: "string" },
+          description: "Optional subset of token account pubkeys to revoke; omit to wipe all revocable delegates.",
+        },
+        execute: {
+          type: "boolean",
+          description: "If true, sign, submit, and verify on-chain using configured headless signer + RPC (default false: prepare only).",
+        },
+      },
+      required: ["wallet"],
+      additionalProperties: false,
+    },
+  },
 ];
 
 export interface VelonMcpServerOptions {
@@ -472,6 +502,40 @@ export class VelonMcpServer {
             },
           });
           return okResult(report);
+        }
+        case "velon_panic_revoke_wallet": {
+          const wallet = requireString(args, "wallet");
+          const stateVersions = optionalStringArray(args, "state_versions");
+          const sources = optionalStringArray(args, "sources");
+          const execute = args.execute === true;
+          if (!execute) {
+            const prepared = await this.client.prepareBatchRevoke({
+              wallet,
+              stateVersions,
+              sources,
+            });
+            return okResult(prepared);
+          }
+          if (!this.signTransaction) {
+            return errResult(
+              "velon_panic_revoke_wallet with execute=true requires a configured headless signer (VELON_SIGNER_KEYPAIR_PATH or VELON_SIGNER_SECRET_JSON).",
+            );
+          }
+          if (!this.rpc && !this.submitSignedTransaction) {
+            return errResult(
+              "velon_panic_revoke_wallet with execute=true requires SOLANA_RPC_URL or submitSignedTransaction.",
+            );
+          }
+          const result = await this.client.panicRevokeWallet({
+            wallet,
+            stateVersions,
+            sources,
+            signTransaction: this.signTransaction,
+            rpc: this.rpc,
+            submitSignedTransaction: this.submitSignedTransaction,
+            waitForFinality: this.waitForFinality,
+          });
+          return okResult(result);
         }
         default:
           return errResult(`Unknown Velon MCP tool '${name}'.`);

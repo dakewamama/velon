@@ -515,6 +515,80 @@ export interface SimulateTransactionResponse {
   plain_summary: string;
 }
 
+export interface BatchRevokePrepareRequest {
+  wallet: string;
+  stateVersions?: string[];
+  sources?: string[];
+  maxInstructionsPerTx?: number;
+}
+
+export interface PreparedBatchTransaction {
+  chunk_index: number;
+  signing_transaction_base64: string;
+  lifetime: TransactionLifetime;
+  sources: string[];
+  instruction_count: number;
+  execution_agreement: boolean;
+  changes: Record<string, unknown>[];
+}
+
+export interface SkippedRevokeTarget {
+  source: string;
+  protocol: string;
+  reason: string;
+}
+
+export interface BatchRevokePrepareResponse {
+  batch_simulation_id: string;
+  wallet: string;
+  cluster: string;
+  min_context_slot: number;
+  state_versions: string[];
+  transactions: PreparedBatchTransaction[];
+  total_revoked_count: number;
+  skipped_unrevocable: SkippedRevokeTarget[];
+  eliminated_nominal_usd: number;
+  eliminated_realizable_drain_usd: number;
+  market_status: MarketStatus;
+}
+
+export interface BatchRevokeVerifyRequest {
+  wallet: string;
+  signedTransaction: string;
+  sources: string[];
+  stateVersions?: string[];
+}
+
+export interface BatchRevokeVerifyResponse {
+  verification_id: string;
+  signature: string;
+  finalized_slot: number;
+  wallet: string;
+  verified_sources: string[];
+  removed_count: number;
+  all_delegates_cleared: boolean;
+}
+
+export interface PanicRevokeWalletParams {
+  wallet: string;
+  stateVersions?: string[];
+  sources?: string[];
+  maxInstructionsPerTx?: number;
+  signTransaction: SignTransactionCallback;
+  rpc?: RevokeRpc;
+  submitSignedTransaction?: (
+    signedTransactionBase64: string,
+    signedBytes: Uint8Array,
+  ) => Promise<void>;
+  waitForFinality?: (signature: string) => Promise<void>;
+  abortSignal?: AbortSignal;
+}
+
+export interface PanicRevokeWalletResult {
+  prepared: BatchRevokePrepareResponse;
+  verified: BatchRevokeVerifyResponse[];
+}
+
 function decodeBase64(b64: string): Uint8Array {
   return new Uint8Array(Buffer.from(b64, "base64"));
 }
@@ -894,5 +968,113 @@ export class VelonClient {
       },
       signal,
     );
+  }
+
+  async prepareBatchRevoke(
+    params: BatchRevokePrepareRequest,
+    signal?: AbortSignal,
+  ): Promise<BatchRevokePrepareResponse> {
+    return this.request<BatchRevokePrepareResponse>(
+      "POST",
+      "/v1/actions/revoke/batch-prepare",
+      {
+        wallet: params.wallet,
+        ...(params.stateVersions ? { state_versions: params.stateVersions } : {}),
+        ...(params.sources ? { sources: params.sources } : {}),
+        ...(params.maxInstructionsPerTx !== undefined
+          ? { max_instructions_per_tx: params.maxInstructionsPerTx }
+          : {}),
+      },
+      signal,
+    );
+  }
+
+  async verifyBatchRevoke(
+    params: BatchRevokeVerifyRequest,
+    signal?: AbortSignal,
+  ): Promise<BatchRevokeVerifyResponse> {
+    return this.request<BatchRevokeVerifyResponse>(
+      "POST",
+      "/v1/actions/revoke/batch-verify",
+      {
+        wallet: params.wallet,
+        signed_transaction: params.signedTransaction,
+        sources: params.sources,
+        ...(params.stateVersions ? { state_versions: params.stateVersions } : {}),
+      },
+      signal,
+    );
+  }
+
+  async panicRevokeWallet(
+    params: PanicRevokeWalletParams,
+  ): Promise<PanicRevokeWalletResult> {
+    const prepared = await this.prepareBatchRevoke(
+      {
+        wallet: params.wallet,
+        stateVersions: params.stateVersions,
+        sources: params.sources,
+        maxInstructionsPerTx: params.maxInstructionsPerTx,
+      },
+      params.abortSignal,
+    );
+    const verified: BatchRevokeVerifyResponse[] = [];
+    for (const chunk of prepared.transactions) {
+      if (!chunk.execution_agreement) {
+        throw new Error("Velon batch simulation did not establish execution agreement");
+      }
+      const reviewBytes = decodeBase64(chunk.signing_transaction_base64);
+      let signedTransactionBase64: string;
+      let signature = "";
+
+      if (params.rpc && !params.submitSignedTransaction) {
+        const submission = await signAndSubmitReviewedTransaction(
+          params.rpc,
+          reviewBytes,
+          params.signTransaction,
+          {
+            genesisHash: prepared.cluster,
+            minContextSlot: BigInt(prepared.min_context_slot),
+            lifetime: {
+              blockhash: chunk.lifetime.blockhash as Blockhash,
+              lastValidBlockHeight: BigInt(chunk.lifetime.last_valid_block_height),
+            },
+            abortSignal: params.abortSignal,
+          },
+        );
+        if (submission.status !== "submitted") {
+          throw submission.error ?? new Error("Signed batch revoke submission failed");
+        }
+        signedTransactionBase64 = submission.signedTransaction;
+        signature = submission.signature;
+      } else if (params.submitSignedTransaction) {
+        const signedBytes = await signReviewedTransaction(
+          reviewBytes,
+          params.signTransaction,
+        );
+        signedTransactionBase64 = encodeBase64(signedBytes);
+        await params.submitSignedTransaction(signedTransactionBase64, signedBytes);
+      } else {
+        throw new Error(
+          "panicRevokeWallet requires either `rpc` or `submitSignedTransaction`.",
+        );
+      }
+
+      if (params.waitForFinality) {
+        await params.waitForFinality(signature);
+      }
+
+      const receipt = await this.verifyBatchRevoke(
+        {
+          wallet: params.wallet,
+          signedTransaction: signedTransactionBase64,
+          sources: chunk.sources,
+          stateVersions: prepared.state_versions,
+        },
+        params.abortSignal,
+      );
+      verified.push(receipt);
+    }
+    return { prepared, verified };
   }
 }

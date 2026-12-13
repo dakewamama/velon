@@ -331,6 +331,44 @@ function createMockVelonStack() {
           plain_summary: "BLOCKED: cpi_token_owner_takeover",
         });
       }
+      if (req.method === "POST" && url.pathname === "/v1/actions/revoke/batch-prepare") {
+        const body = (await req.json()) as Record<string, unknown>;
+        return Response.json({
+          batch_simulation_id: "batch_mcp_01",
+          wallet: body.wallet,
+          cluster: "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d",
+          min_context_slot: 100,
+          state_versions: ["snap_longtail_01"],
+          transactions: [
+            {
+              chunk_index: 0,
+              signing_transaction_base64: reviewedTxBase64,
+              lifetime: { blockhash: blockhashStr, last_valid_block_height: 200 },
+              sources: [fixture.source],
+              instruction_count: 1,
+              execution_agreement: true,
+              changes: [{ kind: "removed", authorization: { id: "spl:ltai:delegate:spend" } }],
+            },
+          ],
+          total_revoked_count: 1,
+          skipped_unrevocable: [],
+          eliminated_nominal_usd: 4200,
+          eliminated_realizable_drain_usd: 1500,
+          market_status: "live",
+        });
+      }
+      if (req.method === "POST" && url.pathname === "/v1/actions/revoke/batch-verify") {
+        const body = (await req.json()) as Record<string, unknown>;
+        return Response.json({
+          verification_id: "bver_mcp_01",
+          signature: submittedSig ?? "sig",
+          finalized_slot: 105,
+          wallet: body.wallet,
+          verified_sources: body.sources ?? [fixture.source],
+          removed_count: 1,
+          all_delegates_cleared: true,
+        });
+      }
       return Response.json({ error: "Not found" }, { status: 404 });
     },
   });
@@ -373,6 +411,7 @@ test("VelonMcpServer exposes all 5 MCP tools and executes end-to-end JSON-RPC ca
     "velon_execute_kill_switch",
     "velon_create_exposure_monitor",
     "velon_preflight_transaction",
+    "velon_panic_revoke_wallet",
   ]);
 
   // 2. velon_inspect_wallet_exposure
@@ -473,6 +512,26 @@ test("VelonMcpServer exposes all 5 MCP tools and executes end-to-end JSON-RPC ca
     .structuredContent;
   expect(preflightData.verdict).toBe("block");
 
+  // 6c. velon_panic_revoke_wallet (execute=true runs batch-prepare -> exact sign -> submit -> batch-verify)
+  const panicResp = await mcp.handleRequest({
+    jsonrpc: "2.0",
+    id: 9,
+    method: "tools/call",
+    params: {
+      name: "velon_panic_revoke_wallet",
+      arguments: {
+        wallet: ownerAddress,
+        execute: true,
+      },
+    },
+  });
+  const panicData = (panicResp?.result as { structuredContent: Record<string, unknown> })
+    .structuredContent;
+  expect((panicData.prepared as Record<string, unknown>).total_revoked_count).toBe(1);
+  expect(((panicData.verified as Array<Record<string, unknown>>)[0])?.all_delegates_cleared).toBe(
+    true,
+  );
+
   // 7. Missing headless signer returns clean structured isError without crashing.
   const readOnlyMcp = new VelonMcpServer({ client });
   const noSigner = await readOnlyMcp.callTool("velon_execute_kill_switch", {
@@ -561,6 +620,18 @@ test("MCP stdio binary serves newline-delimited JSON-RPC over real stdin/stdout"
         },
       },
     }),
+    JSON.stringify({
+      jsonrpc: "2.0",
+      id: 9,
+      method: "tools/call",
+      params: {
+        name: "velon_panic_revoke_wallet",
+        arguments: {
+          wallet: ownerAddress,
+          execute: true,
+        },
+      },
+    }),
   ];
   proc.stdin.write(`${requests.join("\n")}\n`);
   proc.stdin.end();
@@ -578,11 +649,11 @@ test("MCP stdio binary serves newline-delimited JSON-RPC over real stdin/stdout"
     .split("\n")
     .filter(Boolean)
     .map((line) => JSON.parse(line) as JsonRpcResponse);
-  expect(lines).toHaveLength(8);
+  expect(lines).toHaveLength(9);
   expect(lines[0]?.id).toBe(1);
   expect(lines[1]?.id).toBe(2);
   const listedTools = (lines[1]?.result as { tools: typeof VELON_MCP_TOOLS }).tools;
-  expect(listedTools).toHaveLength(6);
+  expect(listedTools).toHaveLength(7);
   for (const tool of listedTools) {
     expect(tool.inputSchema.type).toBe("object");
   }
@@ -599,4 +670,9 @@ test("MCP stdio binary serves newline-delimited JSON-RPC over real stdin/stdout"
   expect(byId.get(7)?.structuredContent.id).toBe("mon_mcp_1");
   expect(byId.get(8)?.isError).toBeUndefined();
   expect(byId.get(8)?.structuredContent.verdict).toBe("block");
+  expect(byId.get(9)?.isError).toBeUndefined();
+  expect(
+    ((byId.get(9)?.structuredContent.verified as Array<Record<string, unknown>>)[0])
+      ?.all_delegates_cleared,
+  ).toBe(true);
 });

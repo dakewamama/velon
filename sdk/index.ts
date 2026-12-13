@@ -54,6 +54,14 @@ export {
   type BunkerPostureTransition,
   type DeltaUsdExposure,
   type SimulateTransactionResponse,
+  type BatchRevokePrepareRequest,
+  type PreparedBatchTransaction,
+  type SkippedRevokeTarget,
+  type BatchRevokePrepareResponse,
+  type BatchRevokeVerifyRequest,
+  type BatchRevokeVerifyResponse,
+  type PanicRevokeWalletParams,
+  type PanicRevokeWalletResult,
 } from "./src/client"
 export {
   withVelonFirewall,

@@ -28,6 +28,7 @@ use std::{
 };
 
 pub mod auth;
+pub mod batch_revoke;
 pub mod catalog_manager;
 pub mod constants;
 pub mod decoder;

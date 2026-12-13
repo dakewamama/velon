@@ -3,6 +3,10 @@
 use crate::{
     Error, Journal, Record,
     auth::{AuthState, TenantContext, generate_random_hex, require_v1_auth},
+    batch_revoke::{
+        BatchRevokePrepareRequest, BatchRevokePrepareResponse, BatchRevokeVerifyRequest,
+        BatchRevokeVerifyResponse, prepare_batch_revoke, verify_batch_revoke,
+    },
     catalog_manager::{CatalogManager, ProgramUpgradeEvent},
     diff_records, diff_wallet_records,
     features::FeatureCache,
@@ -1877,6 +1881,22 @@ async fn simulate_transaction_firewall(
     Ok(Json(resp))
 }
 
+async fn batch_prepare_revoke(
+    State(state): State<V1State>,
+    Json(req): Json<BatchRevokePrepareRequest>,
+) -> ApiResult<BatchRevokePrepareResponse> {
+    let resp = prepare_batch_revoke(&state, req).await.map_err(api_error)?;
+    Ok(Json(resp))
+}
+
+async fn batch_verify_revoke(
+    State(state): State<V1State>,
+    Json(req): Json<BatchRevokeVerifyRequest>,
+) -> ApiResult<BatchRevokeVerifyResponse> {
+    let resp = verify_batch_revoke(&state, req).await.map_err(api_error)?;
+    Ok(Json(resp))
+}
+
 pub fn router(state: V1State) -> Router {
     Router::new()
         .route("/v1/wallets/:address/inspect", post(inspect_wallet))
@@ -1886,6 +1906,8 @@ pub fn router(state: V1State) -> Router {
         .route("/v1/actions/revoke/prepare", post(prepare_revoke))
         .route("/v1/actions/revoke/revalidate", post(revalidate_revoke))
         .route("/v1/actions/revoke/verify", post(verify_revoke))
+        .route("/v1/actions/revoke/batch-prepare", post(batch_prepare_revoke))
+        .route("/v1/actions/revoke/batch-verify", post(batch_verify_revoke))
         .route("/v1/evidence/revoke/:verification_id", get(get_revoke_evidence))
         .route("/v1/programs/attestations", post(register_program_attestation))
         .route("/v1/programs/:program_id/identity", get(get_program_identity))

@@ -927,6 +927,10 @@ fn units_to_ui(raw: u64, decimals: u8) -> f64 {
     (raw as f64) / 10_f64.powi(i32::from(decimals))
 }
 
+pub fn round_usd_public(value: f64) -> f64 {
+    round_usd(value)
+}
+
 fn round_usd(value: f64) -> f64 {
     if !value.is_finite() || value <= 0.0 {
         return 0.0;
