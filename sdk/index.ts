@@ -39,12 +39,27 @@ export {
   type ProofProvenance,
   type ProgramAttestation,
   type ProgramIdentityResponse,
+  type OtterSecStatus,
   type RegisterAttestationRequest,
   type RegisteredAttestationView,
   type CreateMonitorRequest,
   type MonitorView,
   type MonitorAlertView,
+  type FirewallVerdict,
+  type FirewallPolicy,
+  type SimulateTransactionRequest,
+  type FirewallFinding,
+  type FirewallAuthorityChange,
+  type ProgramVerificationSummary,
+  type BunkerPostureTransition,
+  type DeltaUsdExposure,
+  type SimulateTransactionResponse,
 } from "./src/client"
+export {
+  withVelonFirewall,
+  VelonFirewallBlockedError,
+  type VelonFirewallOptions,
+} from "./src/firewall"
 export {
   VelonMcpServer,
   VELON_MCP_TOOLS,

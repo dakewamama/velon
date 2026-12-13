@@ -34,6 +34,7 @@ pub mod decoder;
 pub mod events;
 pub mod extractor;
 pub mod features;
+pub mod firewall;
 pub mod history;
 pub mod market;
 pub mod ottersec;

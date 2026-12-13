@@ -6,6 +6,7 @@ use crate::{
     catalog_manager::{CatalogManager, ProgramUpgradeEvent},
     diff_records, diff_wallet_records,
     features::FeatureCache,
+    firewall::{SimulateTransactionRequest, SimulateTransactionResponse, simulate_preflight},
     market::{MarketClient, extract_action_source, is_spend_exposure_grant},
     ottersec::{OtterSecClient, OtterSecStatus},
     rpc::{
@@ -702,7 +703,7 @@ fn validate_sha256_prefixed(
     Ok(())
 }
 
-async fn resolve_program_attestation(
+pub(crate) async fn resolve_program_attestation(
     journal: &Journal,
     cluster: &str,
     program_id: &str,
@@ -1868,9 +1869,18 @@ pub fn spawn_monitor_worker(state: V1State) -> tokio::task::JoinHandle<()> {
     })
 }
 
+async fn simulate_transaction_firewall(
+    State(state): State<V1State>,
+    Json(req): Json<SimulateTransactionRequest>,
+) -> ApiResult<SimulateTransactionResponse> {
+    let resp = simulate_preflight(&state, req).await.map_err(api_error)?;
+    Ok(Json(resp))
+}
+
 pub fn router(state: V1State) -> Router {
     Router::new()
         .route("/v1/wallets/:address/inspect", post(inspect_wallet))
+        .route("/v1/transactions/simulate", post(simulate_transaction_firewall))
         .route("/v1/observe", post(observe_scope))
         .route("/v1/diff", post(diff_snapshots))
         .route("/v1/actions/revoke/prepare", post(prepare_revoke))

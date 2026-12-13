@@ -300,6 +300,37 @@ function createMockVelonStack() {
           { status: 201 },
         );
       }
+      if (req.method === "POST" && url.pathname === "/v1/transactions/simulate") {
+        const body = (await req.json()) as Record<string, unknown>;
+        return Response.json({
+          simulation_id: "fw_mcp_01",
+          cluster: "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d",
+          slot: 454547887,
+          signer: body.signer,
+          message_version: "legacy",
+          verdict: "block",
+          simulation_succeeded: true,
+          findings: [
+            {
+              severity: "critical",
+              code: "cpi_token_owner_takeover",
+              message: "Simulated execution transfers token account ownership.",
+            },
+          ],
+          authority_changes: [],
+          bunker_posture_changes: [],
+          program_verifications: [],
+          market_status: "live",
+          delta_usd_exposure: {
+            total_added_nominal_usd: 5000,
+            total_added_realizable_drain_usd: 2000,
+            priced_changes_count: 1,
+            unpriced_changes_count: 0,
+          },
+          runtime_warnings: [],
+          plain_summary: "BLOCKED: cpi_token_owner_takeover",
+        });
+      }
       return Response.json({ error: "Not found" }, { status: 404 });
     },
   });
@@ -341,6 +372,7 @@ test("VelonMcpServer exposes all 5 MCP tools and executes end-to-end JSON-RPC ca
     "velon_prepare_kill_switch",
     "velon_execute_kill_switch",
     "velon_create_exposure_monitor",
+    "velon_preflight_transaction",
   ]);
 
   // 2. velon_inspect_wallet_exposure
@@ -423,6 +455,24 @@ test("VelonMcpServer exposes all 5 MCP tools and executes end-to-end JSON-RPC ca
   expect(stack.getLastMonitorBody()?.max_total_usd_exposure).toBe(5000);
   expect(stack.getLastMonitorBody()?.alert_on_24h_spike_pct).toBe(50);
 
+  // 6b. velon_preflight_transaction
+  const preflightResp = await mcp.handleRequest({
+    jsonrpc: "2.0",
+    id: 8,
+    method: "tools/call",
+    params: {
+      name: "velon_preflight_transaction",
+      arguments: {
+        transaction_base64: reviewedTxBase64,
+        signer: ownerAddress,
+        max_new_usd_exposure: 1000,
+      },
+    },
+  });
+  const preflightData = (preflightResp?.result as { structuredContent: Record<string, unknown> })
+    .structuredContent;
+  expect(preflightData.verdict).toBe("block");
+
   // 7. Missing headless signer returns clean structured isError without crashing.
   const readOnlyMcp = new VelonMcpServer({ client });
   const noSigner = await readOnlyMcp.callTool("velon_execute_kill_switch", {
@@ -499,6 +549,18 @@ test("MCP stdio binary serves newline-delimited JSON-RPC over real stdin/stdout"
         },
       },
     }),
+    JSON.stringify({
+      jsonrpc: "2.0",
+      id: 8,
+      method: "tools/call",
+      params: {
+        name: "velon_preflight_transaction",
+        arguments: {
+          transaction_base64: reviewedTxBase64,
+          signer: ownerAddress,
+        },
+      },
+    }),
   ];
   proc.stdin.write(`${requests.join("\n")}\n`);
   proc.stdin.end();
@@ -516,11 +578,11 @@ test("MCP stdio binary serves newline-delimited JSON-RPC over real stdin/stdout"
     .split("\n")
     .filter(Boolean)
     .map((line) => JSON.parse(line) as JsonRpcResponse);
-  expect(lines).toHaveLength(7);
+  expect(lines).toHaveLength(8);
   expect(lines[0]?.id).toBe(1);
   expect(lines[1]?.id).toBe(2);
   const listedTools = (lines[1]?.result as { tools: typeof VELON_MCP_TOOLS }).tools;
-  expect(listedTools).toHaveLength(5);
+  expect(listedTools).toHaveLength(6);
   for (const tool of listedTools) {
     expect(tool.inputSchema.type).toBe("object");
   }
@@ -535,4 +597,6 @@ test("MCP stdio binary serves newline-delimited JSON-RPC over real stdin/stdout"
   expect(byId.get(6)?.structuredContent.verification_id).toBe("ver_mcp_01");
   expect(byId.get(7)?.isError).toBeUndefined();
   expect(byId.get(7)?.structuredContent.id).toBe("mon_mcp_1");
+  expect(byId.get(8)?.isError).toBeUndefined();
+  expect(byId.get(8)?.structuredContent.verdict).toBe("block");
 });

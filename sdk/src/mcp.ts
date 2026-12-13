@@ -200,6 +200,46 @@ export const VELON_MCP_TOOLS: readonly McpToolDefinition[] = [
       additionalProperties: false,
     },
   },
+  {
+    name: "velon_preflight_transaction",
+    description:
+      "Pre-sign standing-authority firewall for any unsigned or partially signed Legacy or Versioned V0 Solana transaction (resolving Address Lookup Tables). Detects CPI-hidden delegates, SetAuthority/Assign takeovers, Quantum Bunker Mode downgrades, program ELF mismatches against certified/OtterSec hashes, and CoinGecko delta USD blast radius, returning verdict allow, warn, or block.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        transaction_base64: {
+          type: "string",
+          description: "Base64-encoded Solana Legacy or Versioned V0 transaction wire bytes.",
+        },
+        signer: {
+          type: "string",
+          description: "Base58 Solana signer / wallet address evaluating the transaction.",
+        },
+        max_new_usd_exposure: {
+          type: "number",
+          description: "Optional USD cap on newly granted standing spend exposure before blocking.",
+        },
+        block_uncertified_programs: {
+          type: "boolean",
+          description: "Block when any non-core invoked program is neither certified nor OtterSec verified.",
+        },
+        block_authority_takeover: {
+          type: "boolean",
+          description: "Block account ownership, SetAuthority, or Stake authority takeovers (default true).",
+        },
+        block_durable_nonce: {
+          type: "boolean",
+          description: "Block durable nonce transactions (default false; warns by default).",
+        },
+        block_bunker_weakening: {
+          type: "boolean",
+          description: "Block transactions that weaken Quantum Bunker Mode posture on Stake Accounts (default true).",
+        },
+      },
+      required: ["transaction_base64", "signer"],
+      additionalProperties: false,
+    },
+  },
 ];
 
 export interface VelonMcpServerOptions {
@@ -399,6 +439,39 @@ export class VelonMcpServer {
             alertOn24hSpikePct,
           });
           return okResult(monitor);
+        }
+        case "velon_preflight_transaction": {
+          const transactionBase64 = requireString(args, "transaction_base64");
+          const signer = requireString(args, "signer");
+          const maxNewUsdExposure = optionalPositiveNumber(args, "max_new_usd_exposure");
+          const blockUncertifiedPrograms =
+            typeof args.block_uncertified_programs === "boolean"
+              ? args.block_uncertified_programs
+              : undefined;
+          const blockAuthorityTakeover =
+            typeof args.block_authority_takeover === "boolean"
+              ? args.block_authority_takeover
+              : undefined;
+          const blockDurableNonce =
+            typeof args.block_durable_nonce === "boolean"
+              ? args.block_durable_nonce
+              : undefined;
+          const blockBunkerWeakening =
+            typeof args.block_bunker_weakening === "boolean"
+              ? args.block_bunker_weakening
+              : undefined;
+          const report = await this.client.preflightTransaction({
+            transactionBase64,
+            signer,
+            policy: {
+              maxNewUsdExposure,
+              blockUncertifiedPrograms,
+              blockAuthorityTakeover,
+              blockDurableNonce,
+              blockBunkerWeakening,
+            },
+          });
+          return okResult(report);
         }
         default:
           return errResult(`Unknown Velon MCP tool '${name}'.`);

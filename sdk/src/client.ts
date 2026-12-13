@@ -429,6 +429,92 @@ export interface MonitorAlertView {
   attempts: number;
 }
 
+export type FirewallVerdict = "allow" | "warn" | "block";
+
+export interface FirewallPolicy {
+  maxNewUsdExposure?: number;
+  blockUncertifiedPrograms?: boolean;
+  blockAuthorityTakeover?: boolean;
+  blockDurableNonce?: boolean;
+  blockBunkerWeakening?: boolean;
+}
+
+export interface SimulateTransactionRequest {
+  transactionBase64: string;
+  signer: string;
+  policy?: FirewallPolicy;
+}
+
+export interface FirewallFinding {
+  severity: "info" | "warning" | "critical" | string;
+  code: string;
+  message: string;
+  account?: string;
+  program_id?: string;
+}
+
+export interface FirewallAuthorityChange {
+  kind: "added" | "changed" | "removed" | string;
+  authorization_id: string;
+  protocol: string;
+  plain_summary: string;
+  allowance_label: string;
+  change: Record<string, unknown>;
+  mint?: string;
+  symbol?: string;
+  delta_nominal_usd_at_risk?: number;
+  delta_realizable_drain_usd?: number;
+  market_risk_flags?: string[];
+}
+
+export interface ProgramVerificationSummary {
+  program_id: string;
+  is_native: boolean;
+  invoked: boolean;
+  delegated_authority_owner: boolean;
+  deployment_slot?: number;
+  upgrade_authority?: string;
+  immutable?: boolean;
+  unpadded_elf_hash?: string;
+  sbpf_version?: number;
+  attestation?: ProgramAttestation;
+  ottersec?: OtterSecStatus;
+}
+
+export interface BunkerPostureTransition {
+  stake_account: string;
+  before_posture: string;
+  after_posture: string;
+  weakened: boolean;
+  reasons: string[];
+}
+
+export interface DeltaUsdExposure {
+  total_added_nominal_usd: number;
+  total_added_realizable_drain_usd: number;
+  priced_changes_count: number;
+  unpriced_changes_count: number;
+}
+
+export interface SimulateTransactionResponse {
+  simulation_id: string;
+  cluster: string;
+  slot: number;
+  signer: string;
+  message_version: "legacy" | "v0" | string;
+  verdict: FirewallVerdict;
+  simulation_succeeded: boolean;
+  simulation_error?: unknown;
+  findings: FirewallFinding[];
+  authority_changes: FirewallAuthorityChange[];
+  bunker_posture_changes: BunkerPostureTransition[];
+  program_verifications: ProgramVerificationSummary[];
+  market_status: MarketStatus;
+  delta_usd_exposure: DeltaUsdExposure;
+  runtime_warnings: string[];
+  plain_summary: string;
+}
+
 function decodeBase64(b64: string): Uint8Array {
   return new Uint8Array(Buffer.from(b64, "base64"));
 }
@@ -770,6 +856,42 @@ export class VelonClient {
       "GET",
       `/v1/monitors/${encodeURIComponent(id)}/alerts`,
       undefined,
+      signal,
+    );
+  }
+
+  async preflightTransaction(
+    params: SimulateTransactionRequest,
+    signal?: AbortSignal,
+  ): Promise<SimulateTransactionResponse> {
+    const p = params.policy;
+    const policy = p
+      ? {
+          ...(p.maxNewUsdExposure !== undefined
+            ? { max_new_usd_exposure: p.maxNewUsdExposure }
+            : {}),
+          ...(p.blockUncertifiedPrograms !== undefined
+            ? { block_uncertified_programs: p.blockUncertifiedPrograms }
+            : {}),
+          ...(p.blockAuthorityTakeover !== undefined
+            ? { block_authority_takeover: p.blockAuthorityTakeover }
+            : {}),
+          ...(p.blockDurableNonce !== undefined
+            ? { block_durable_nonce: p.blockDurableNonce }
+            : {}),
+          ...(p.blockBunkerWeakening !== undefined
+            ? { block_bunker_weakening: p.blockBunkerWeakening }
+            : {}),
+        }
+      : undefined;
+    return this.request<SimulateTransactionResponse>(
+      "POST",
+      "/v1/transactions/simulate",
+      {
+        transaction_base64: params.transactionBase64,
+        signer: params.signer,
+        ...(policy ? { policy } : {}),
+      },
       signal,
     );
   }
