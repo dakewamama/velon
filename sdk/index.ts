@@ -69,6 +69,17 @@ export {
   type VelonFirewallOptions,
 } from "./src/firewall"
 export {
+  createX402Fetch,
+  X402BudgetExceededError,
+  decodePaymentRequired,
+  encodePaymentSignature,
+  decodePaymentResponse,
+  type X402PaymentRequirements,
+  type X402PaymentRequired,
+  type X402PaymentResponse,
+  type CreateX402FetchOptions,
+} from "./src/x402"
+export {
   VelonMcpServer,
   VELON_MCP_TOOLS,
   MCP_PROTOCOL_VERSION,

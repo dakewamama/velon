@@ -1,6 +1,6 @@
 //! Tenant API key issuance (`vl_live_...`), SHA-256 verification, and per-tenant token-bucket rate limiting.
 
-use crate::{Error, Journal};
+use crate::{Error, Journal, x402::{X402Rail, attach_payment_response_header}};
 use axum::{
     Json,
     extract::{Request, State},
@@ -147,6 +147,7 @@ pub struct AuthState {
     journal: Journal,
     internal_key_hash: Option<String>,
     buckets: Arc<Mutex<BTreeMap<String, TokenBucket>>>,
+    x402: Option<X402Rail>,
 }
 
 impl AuthState {
@@ -159,6 +160,7 @@ impl AuthState {
             journal,
             internal_key_hash,
             buckets: Arc::new(Mutex::new(BTreeMap::new())),
+            x402: None,
         }
     }
 
@@ -166,6 +168,11 @@ impl AuthState {
         self.internal_key_hash = plaintext
             .filter(|v| !v.is_empty())
             .map(|v| hash_api_key(&v));
+        self
+    }
+
+    pub fn with_x402(mut self, rail: X402Rail) -> Self {
+        self.x402 = Some(rail);
         self
     }
 
@@ -219,35 +226,47 @@ fn unauthorized() -> Response {
         .into_response()
 }
 
-/// Axum middleware enforcing `Authorization: Bearer vl_live_...` and per-tenant token-bucket RPM limits.
+/// Axum middleware enforcing `Authorization: Bearer vl_live_...` (with per-tenant RPM limits)
+/// OR optional x402 Protocol v2 Solana USDC pay-per-call settlement (`PAYMENT-SIGNATURE`).
 pub async fn require_v1_auth(
     State(auth): State<AuthState>,
     mut request: Request,
     next: Next,
 ) -> Response {
-    let Some(header_val) = request
+    let maybe_bearer = request
         .headers()
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
-    else {
-        return unauthorized();
-    };
-    let Some(token) = header_val.strip_prefix("Bearer ") else {
-        return unauthorized();
-    };
-    if token.is_empty() {
-        return unauthorized();
-    }
-    let tenant = match auth.resolve_tenant(token).await {
-        Ok(Some(tenant)) => tenant,
-        Ok(None) => return unauthorized(),
-        Err(_) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({ "error": "Authentication lookup failed" })),
-            )
-                .into_response();
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .filter(|s| !s.is_empty());
+
+    let (tenant, x402_receipt) = if let Some(token) = maybe_bearer {
+        match auth.resolve_tenant(token).await {
+            Ok(Some(tenant)) => (tenant, None),
+            Ok(None) => return unauthorized(),
+            Err(_) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({ "error": "Authentication lookup failed" })),
+                )
+                    .into_response();
+            }
         }
+    } else if let Some(rail) = &auth.x402 {
+        let route = request.uri().path().to_owned();
+        match rail.verify_and_settle(request.headers(), &route).await {
+            Ok(receipt) => (
+                TenantContext {
+                    tenant_id: format!("x402:{}", receipt.payer),
+                    tier: "x402".into(),
+                    rpm_limit: 60,
+                },
+                Some(receipt),
+            ),
+            Err(challenge_resp) => return challenge_resp,
+        }
+    } else {
+        return unauthorized();
     };
 
     let limit_header = HeaderName::from_static("x-ratelimit-limit");
@@ -264,6 +283,9 @@ pub async fn require_v1_auth(
             }
             if let Ok(v) = HeaderValue::from_str(&remaining.to_string()) {
                 headers.insert(remaining_header, v);
+            }
+            if let Some(receipt) = x402_receipt {
+                attach_payment_response_header(&mut response, &receipt);
             }
             response
         }

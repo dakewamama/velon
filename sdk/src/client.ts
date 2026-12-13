@@ -22,7 +22,8 @@ export type RevokeRpc = Rpc<
 
 export interface VelonClientOptions {
   baseUrl: string;
-  apiKey: string;
+  /** Tenant Bearer API key (`vl_live_...`). Optional when authenticating via `createX402Fetch`. */
+  apiKey?: string;
   fetch?: typeof globalThis.fetch;
 }
 
@@ -617,12 +618,11 @@ function parseRateLimit(headers: Headers): RateLimitInfo {
  */
 export class VelonClient {
   private readonly baseUrl: string;
-  private readonly apiKey: string;
+  private readonly apiKey?: string;
   private readonly fetchImpl: typeof globalThis.fetch;
 
   constructor(options: VelonClientOptions) {
     if (!options.baseUrl) throw new Error("VelonClient requires baseUrl");
-    if (!options.apiKey) throw new Error("VelonClient requires apiKey");
     this.baseUrl = options.baseUrl.replace(/\/+$/, "");
     this.apiKey = options.apiKey;
     this.fetchImpl = options.fetch ?? globalThis.fetch;
@@ -634,9 +634,10 @@ export class VelonClient {
     body?: unknown,
     signal?: AbortSignal,
   ): Promise<T> {
-    const headers: Record<string, string> = {
-      Authorization: `Bearer ${this.apiKey}`,
-    };
+    const headers: Record<string, string> = {};
+    if (this.apiKey) {
+      headers.Authorization = `Bearer ${this.apiKey}`;
+    }
     if (body !== undefined) {
       headers["Content-Type"] = "application/json";
     }

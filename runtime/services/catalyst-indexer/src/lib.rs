@@ -9,7 +9,7 @@ use axum::{
     routing::get,
 };
 use cataloger::{Catalog, ProgramVersion};
-use catalyst_sdk::{self as sdk, Adapter, Context, spl, squads, stake, subscriptions, token2022};
+use catalyst_sdk::{self as sdk, Adapter, Context, spl, squads, stake, subscriptions, swig, token2022};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use solana_account::Account;
@@ -43,6 +43,7 @@ pub mod rpc;
 pub mod summary;
 pub mod types;
 pub mod v1;
+pub mod x402;
 
 /// The SDK is built from this repository, so its revision is the commit the runtime was built
 /// from, marked dirty when the SDK or the permission model had uncommitted changes.
@@ -106,6 +107,10 @@ pub enum Target {
     StakeAccount {
         stake: Pubkey,
     },
+    /// A Swig Smart Wallet config account (`swigypWHEksbC64pWKwah1WTeh9JXwx8H1rJHLdbQMB`).
+    SwigWallet {
+        swig: Pubkey,
+    },
 }
 
 impl Target {
@@ -120,6 +125,7 @@ impl Target {
                 format!("squads-spending-limit:{spending_limit}")
             }
             Self::StakeAccount { stake } => format!("stake:{stake}"),
+            Self::SwigWallet { swig } => format!("swig:{swig}"),
         }
     }
 }
@@ -731,6 +737,32 @@ fn compile_inner(
                         return Err(sdk::Error::UnsupportedVersion);
                     }
                     let state = stake_state(snapshot, *stake)?;
+                    sdk::compile_state(&adapter, &state, &context)?
+                }
+                Target::SwigWallet { swig } => {
+                    let adapter = swig::SwigWalletAdapter;
+                    let context = context_with_mode(
+                        adapter.protocol().program_id,
+                        snapshot,
+                        catalog,
+                        id,
+                        &mut versions,
+                        lenient_features,
+                    )?;
+                    if !adapter.supports(&context.native) {
+                        return Err(sdk::Error::UnsupportedVersion);
+                    }
+                    let account = snapshot
+                        .accounts
+                        .iter()
+                        .find(|(k, _)| k == swig)
+                        .map(|(_, a)| a.clone())
+                        .ok_or(sdk::Error::InsufficientEvidence)?;
+                    let state = swig::State {
+                        address: *swig,
+                        account,
+                        clock_slot: snapshot.observation.slot,
+                    };
                     sdk::compile_state(&adapter, &state, &context)?
                 }
             };

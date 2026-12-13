@@ -21,7 +21,7 @@ use arm::{
     Authorization, AuthorizationChange, Capability, Constraint, ConstraintExpr, Principal,
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
-use catalyst_sdk::{Adapter, Context, spl, squads, stake, token2022};
+use catalyst_sdk::{Adapter, Context, spl, squads, stake, swig, token2022};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use solana_account::Account;
@@ -733,7 +733,18 @@ fn compile_accounts_to_authorizations(
                 }
             }
             if let Ok(compiled) = stake::StakeAccountAdapter
-                .compile_state(&state, &make_ctx(stake::PROGRAM_ID, "solana-stake"))
+                .compile_state(&state, &make_ctx(stake::PROGRAM_ID, "stake"))
+            {
+                auths.extend(compiled);
+            }
+        } else if acc.owner == swig::PROGRAM_ID && acc.data.len() >= swig::SWIG_HEADER_LEN {
+            let state = swig::State {
+                address: *key,
+                account: acc.clone(),
+                clock_slot: clock.slot,
+            };
+            if let Ok(compiled) = swig::SwigWalletAdapter
+                .compile_state(&state, &make_ctx(swig::PROGRAM_ID, "swig"))
             {
                 auths.extend(compiled);
             }

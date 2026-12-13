@@ -290,7 +290,14 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 background_tasks.push(catalyst_indexer::v1::spawn_monitor_worker(
                     v1_state.clone(),
                 ));
-                let auth_state = catalyst_indexer::auth::AuthState::new(journal);
+                let mut auth_state = catalyst_indexer::auth::AuthState::new(journal.clone());
+                if let Some(x402_cfg) = catalyst_indexer::x402::X402Config::from_env() {
+                    auth_state = auth_state.with_x402(catalyst_indexer::x402::X402Rail::new(
+                        x402_cfg,
+                        journal,
+                        v1_state.client.clone(),
+                    ));
+                }
                 app = app.merge(catalyst_indexer::v1::router_with_auth(v1_state, auth_state));
             }
             let listener = tokio::net::TcpListener::bind(address).await?;

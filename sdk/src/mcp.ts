@@ -71,7 +71,7 @@ export const VELON_MCP_TOOLS: readonly McpToolDefinition[] = [
           type: "array",
           items: {
             type: "string",
-            enum: ["spl-token", "token-2022", "subscriptions", "squads-v4", "stake"],
+            enum: ["spl-token", "token-2022", "subscriptions", "squads-v4", "stake", "swig"],
           },
           description:
             "Optional subset of protocols to inspect. Omit to inspect all five supported Solana protocols.",
@@ -171,7 +171,7 @@ export const VELON_MCP_TOOLS: readonly McpToolDefinition[] = [
           type: "array",
           items: {
             type: "string",
-            enum: ["spl-token", "token-2022", "subscriptions", "squads-v4", "stake"],
+            enum: ["spl-token", "token-2022", "subscriptions", "squads-v4", "stake", "swig"],
           },
           description: "Protocols to watch (defaults to all five).",
         },

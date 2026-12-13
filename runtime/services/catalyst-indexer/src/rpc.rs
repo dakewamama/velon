@@ -10,7 +10,7 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use cataloger::{Catalog, ProgramVersion};
 use catalyst_sdk::{
     self as sdk, ActionKind, Adapter, Error as AdapterError, spl, squads, stake, subscriptions,
-    token2022,
+    swig, token2022,
 };
 use mollusk_svm::{Mollusk, program::ProgramCache};
 use serde::{Deserialize, Serialize};
@@ -266,6 +266,10 @@ impl Scope {
                     keys.insert(*stake);
                     keys.insert(stake::PROGRAM_ID);
                 }
+                Target::SwigWallet { swig } => {
+                    keys.insert(*swig);
+                    keys.insert(swig::PROGRAM_ID);
+                }
             }
         }
         for program in [
@@ -274,6 +278,7 @@ impl Scope {
             subscriptions::DelegationAdapter.protocol().program_id,
             squads::SpendingLimitAdapter.protocol().program_id,
             stake::PROGRAM_ID,
+            swig::PROGRAM_ID,
         ] {
             if keys.contains(&program) && verifiable(&program) {
                 keys.insert(get_program_data_address(&program));
@@ -770,7 +775,8 @@ impl Token {
                 Target::SplMint { .. }
                 | Target::SplClose { .. }
                 | Target::SquadsSpendingLimit { .. }
-                | Target::StakeAccount { .. } => false,
+                | Target::StakeAccount { .. }
+                | Target::SwigWallet { .. } => false,
             })
             .cloned()
             .ok_or(AdapterError::UnsupportedOperation)?;
@@ -826,7 +832,8 @@ impl Token {
             Target::SplMint { .. }
             | Target::SplClose { .. }
             | Target::SquadsSpendingLimit { .. }
-            | Target::StakeAccount { .. } => {
+            | Target::StakeAccount { .. }
+            | Target::SwigWallet { .. } => {
                 return Err(AdapterError::UnsupportedOperation.into());
             }
         }
@@ -2495,6 +2502,9 @@ fn chunk_targets(items: Vec<DiscoveredTarget>) -> Vec<Vec<DiscoveredTarget>> {
             Target::StakeAccount { stake } => {
                 needed.insert(*stake);
             }
+            Target::SwigWallet { swig } => {
+                needed.insert(*swig);
+            }
             _ => {}
         }
         let added = needed.difference(&current_keys).count();
@@ -2697,6 +2707,12 @@ pub async fn observe_wallet_with_balances(
     if want_stake {
         protocols_checked.push("stake".into());
     }
+    let want_swig = protocols
+        .iter()
+        .any(|p| matches!(p.to_ascii_lowercase().as_str(), "swig" | "swig-wallet"));
+    if want_swig {
+        protocols_checked.push("swig".into());
+    }
 
     let spl_fut = async {
         if want_spl {
@@ -2807,6 +2823,32 @@ pub async fn observe_wallet_with_balances(
         }
     };
 
+    let swig_fut = async {
+        if want_swig {
+            let direct = client
+                .get_account_with_commitment(&owner, client.commitment())
+                .await
+                .ok()
+                .and_then(|r| r.value)
+                .filter(|acc| acc.owner == swig::PROGRAM_ID);
+            if let Some(acc) = direct {
+                Ok(vec![(owner, acc)])
+            } else {
+                let disc = bs58::encode([1u8]).into_string();
+                get_program_accounts_filtered(
+                    client,
+                    swig::PROGRAM_ID,
+                    vec![serde_json::json!({
+                        "memcmp": { "offset": 0, "bytes": disc }
+                    })],
+                )
+                .await
+            }
+        } else {
+            Ok(Vec::new())
+        }
+    };
+
     let (
         genesis_res,
         spl_res,
@@ -2816,6 +2858,7 @@ pub async fn observe_wallet_with_balances(
         stake_staker_res,
         stake_withdrawer_res,
         stake_custodian_res,
+        swig_res,
     ) = tokio::join!(
         client.get_genesis_hash(),
         spl_fut,
@@ -2824,7 +2867,8 @@ pub async fn observe_wallet_with_balances(
         squads_fut,
         stake_staker_fut,
         stake_withdrawer_fut,
-        stake_custodian_fut
+        stake_custodian_fut,
+        swig_fut
     );
     let cluster = genesis_res?.to_string();
 
@@ -3183,6 +3227,25 @@ pub async fn observe_wallet_with_balances(
         }
     }
 
+    if let Ok(swig_accounts) = swig_res {
+        for (swig_pubkey, account) in swig_accounts {
+            if let Ok(Some(decoded)) = swig::decode_account(swig_pubkey, &account)
+                && (swig_pubkey == owner || swig::wallet_references_key(&decoded, &owner))
+            {
+                discovered.push(DiscoveredTarget {
+                    target: Target::SwigWallet { swig: swig_pubkey },
+                    witnesses: Vec::new(),
+                    source: swig_pubkey,
+                    protocol: "swig".into(),
+                    reported_delegate: None,
+                    reported_mint: None,
+                    reported_amount: None,
+                    decimals: None,
+                });
+            }
+        }
+    }
+
     let targets_discovered = discovered.len();
     let mut runtime_warnings = Vec::new();
     let mut authorizations = Vec::new();
@@ -3239,6 +3302,7 @@ pub async fn observe_wallet_with_balances(
                 Target::Subscription { .. } => subscriptions::DelegationAdapter.protocol().program_id,
                 Target::SquadsSpendingLimit { .. } => squads::PROGRAM_ID,
                 Target::StakeAccount { .. } => stake::PROGRAM_ID,
+                Target::SwigWallet { .. } => swig::PROGRAM_ID,
             };
             if catalog.knows(&cluster, &prog) {
                 verifiable.push(item);

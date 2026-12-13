@@ -8,6 +8,7 @@ pub mod spl;
 pub mod squads;
 pub mod stake;
 pub mod subscriptions;
+pub mod swig;
 pub mod token2022;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
