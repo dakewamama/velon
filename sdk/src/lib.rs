@@ -10,6 +10,7 @@ pub mod stake;
 pub mod subscriptions;
 pub mod swig;
 pub mod token2022;
+pub mod velon_kernel;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Protocol {
