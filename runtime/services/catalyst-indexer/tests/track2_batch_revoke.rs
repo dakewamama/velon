@@ -104,7 +104,7 @@ fn pack_token(
 
 fn pack_revoked_spl(before: &Account) -> Account {
     // SPL Token Revoke clears only the COption tag (bytes 72..76) and delegated_amount (121..129),
-    // leaving bytes 76..108 untouched — matching real Agave SPL Token execution byte-for-byte!
+    // leaving bytes 76..108 untouched, matching real Agave SPL Token execution byte-for-byte.
     let mut after = before.clone();
     after.data[72..76].fill(0);
     after.data[121..129].fill(0);

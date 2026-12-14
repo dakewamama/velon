@@ -2102,7 +2102,7 @@ pub(crate) fn verify_program(
 
 /// Read-only lenient loader verification used ONLY when a newly activated Solana feature is
 /// unknown to the pinned Agave runtime. Still enforces exact deployment slot, raw ELF hash,
-/// sBPF version, and loaded `.text`/`.rodata` hashes — never accepting binary tampering.
+/// sBPF version, and loaded `.text`/`.rodata` hashes, never accepting binary tampering.
 pub(crate) fn verify_program_lenient(
     snapshot: &Snapshot,
     version: &ProgramVersion,
