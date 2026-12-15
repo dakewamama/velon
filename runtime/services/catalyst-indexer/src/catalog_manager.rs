@@ -7,7 +7,7 @@ use cataloger::{
     AdapterRef, Catalog, ProgramVersion, Provenance, SchemaSource,
     executable::{AGAVE_REVISION, ExecutableEvidence, RuntimeEvidence},
 };
-use catalyst_sdk::{Adapter, spl, squads, subscriptions, token2022};
+use catalyst_sdk::{Adapter, spl, squads, stake, subscriptions, swig, token2022};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use solana_account_decoder_client_types::UiAccountEncoding;
@@ -85,6 +85,18 @@ const SQUADS_BUILDS: &[VerifiedBuild] = &[VerifiedBuild {
     build_toolchain: "solana-verify; https://verify.osec.io/status/SQDS4ep65T869zMMBKyuUq6aD6EgTu8psMjkvj52pCf",
 }];
 
+const STAKE_BUILDS: &[VerifiedBuild] = &[VerifiedBuild {
+    version_hash: "sha256:3d2d39c596ce8be2d47816b4ee5db9fc759d80fde54b08c930ad0b6daed64c2c",
+    source_revision: "solana-program/stake@mainnet-443232000",
+    build_toolchain: "core-bpf immutable mainnet deployment",
+}];
+
+const SWIG_BUILDS: &[VerifiedBuild] = &[VerifiedBuild {
+    version_hash: "sha256:299d02195b68343e503203685aa204ed7834528a5790b3df4d2d43032e346230",
+    source_revision: "anagrambuild/swig-wallet@mainnet-481548632",
+    build_toolchain: "solana-program mainnet deployment",
+}];
+
 pub fn builtin_programs() -> Vec<BuiltinProgramSpec> {
     vec![
         BuiltinProgramSpec {
@@ -129,6 +141,28 @@ pub fn builtin_programs() -> Vec<BuiltinProgramSpec> {
             adapter_file: "squads.rs",
             adapter_version: "0.1",
             builds: SQUADS_BUILDS,
+            required: false,
+        },
+        BuiltinProgramSpec {
+            program_id: stake::PROGRAM_ID,
+            name: "Native Stake",
+            protocol: "stake",
+            schema_uri: "https://github.com/solana-program/stake",
+            schema_revision: "2.0.0",
+            adapter_file: "stake.rs",
+            adapter_version: "0.1",
+            builds: STAKE_BUILDS,
+            required: false,
+        },
+        BuiltinProgramSpec {
+            program_id: swig::PROGRAM_ID,
+            name: "Swig Smart Wallet",
+            protocol: "swig",
+            schema_uri: "https://github.com/anagrambuild/swig-wallet",
+            schema_revision: "2.0.0",
+            adapter_file: "swig.rs",
+            adapter_version: "0.1",
+            builds: SWIG_BUILDS,
             required: false,
         },
     ]
@@ -293,18 +327,30 @@ impl CatalogManager {
             .feature_cache
             .observe_for_epoch(&self.client, &self.journal, cluster, clk.slot, clk.epoch)
             .await?;
-        let svm_features = features.runtime(clk.slot)?;
+        let (svm_features, feature_warnings) = match features.runtime(clk.slot) {
+            Ok(f) => (f, Vec::new()),
+            Err(Error::InvalidObservation("feature unknown to the pinned runtime")) => {
+                features.runtime_lenient(clk.slot)?
+            }
+            Err(other) => return Err(other),
+        };
         let identity = rpc::executable_identity(elf, &svm_features)
             .map_err(|_| Error::Adapter(catalyst_sdk::Error::UnsupportedVersion))?;
         let active_bytes = serde_json::to_vec(&features.active)?;
-        let runtime = RuntimeEvidence {
-            revision: AGAVE_REVISION.into(),
-            environment_hash: identity.environment_hash.clone(),
-            evidence_reference: format!(
-                "features:{cluster}:{}:sha256:{:x}",
-                features.slot,
-                Sha256::digest(&active_bytes)
-            ),
+        let runtime = if feature_warnings.is_empty() {
+            Some(RuntimeEvidence {
+                revision: AGAVE_REVISION.into(),
+                environment_hash: identity.environment_hash.clone(),
+                evidence_reference: format!(
+                    "features:{cluster}:{}:sha256:{:x}",
+                    features.slot,
+                    Sha256::digest(&active_bytes)
+                ),
+            })
+        } else {
+            // Read-only lenient catalog hydration: omit RuntimeEvidence so strict execution paths
+            // (`ProgramVersion::verify_execution`) stay strictly fail-closed until Agave is updated.
+            None
         };
         let version = ProgramVersion {
             cluster: cluster.to_owned(),
@@ -336,7 +382,7 @@ impl CatalogManager {
                 source_revision: Some(build.source_revision.into()),
                 build_toolchain: Some(build.build_toolchain.into()),
                 identity,
-                runtime: Some(runtime),
+                runtime,
             }),
         };
         Ok(Some((version, observed)))

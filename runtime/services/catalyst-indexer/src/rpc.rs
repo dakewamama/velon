@@ -2547,40 +2547,43 @@ fn evaluate_chunk(
     let mut authorizations_out = Vec::new();
     let mut unverified_out = Vec::new();
 
-    let (versions_used, grants): (Vec<ProgramVersion>, Option<Vec<arm::Authorization>>) =
-        match &record.projection {
-            crate::Projection::Compiled { authorizations } => {
-                (record.versions.clone(), Some(authorizations.clone()))
-            }
-            _ => {
-                // Check whether failure was solely due to an unknown newly activated Agave feature.
-                if let Some(features) = &record.snapshot.features
-                    && matches!(
-                        features.runtime(record.snapshot.observation.slot),
-                        Err(Error::InvalidObservation(
-                            "feature unknown to the pinned runtime"
-                        ))
-                    )
-                    && let Ok((lenient_svm, warnings)) =
-                        features.runtime_lenient(record.snapshot.observation.slot)
-                {
-                    for w in warnings {
-                        if !runtime_warnings.contains(&w) {
-                            runtime_warnings.push(w);
-                        }
+    let (versions_used, grants, failure_projection): (
+        Vec<ProgramVersion>,
+        Option<Vec<arm::Authorization>>,
+        Option<crate::Projection>,
+    ) = match &record.projection {
+        crate::Projection::Compiled { authorizations } => {
+            (record.versions.clone(), Some(authorizations.clone()), None)
+        }
+        _ => {
+            // Check whether failure was solely due to an unknown newly activated Agave feature.
+            if let Some(features) = &record.snapshot.features
+                && matches!(
+                    features.runtime(record.snapshot.observation.slot),
+                    Err(Error::InvalidObservation(
+                        "feature unknown to the pinned runtime"
+                    ))
+                )
+                && let Ok((lenient_svm, warnings)) =
+                    features.runtime_lenient(record.snapshot.observation.slot)
+            {
+                for w in warnings {
+                    if !runtime_warnings.contains(&w) {
+                        runtime_warnings.push(w);
                     }
-                    let (v, proj) =
-                        crate::compile_lenient(&record.snapshot, catalog, &record.id, &lenient_svm);
-                    strict_compiled = false;
-                    match proj {
-                        crate::Projection::Compiled { authorizations } => (v, Some(authorizations)),
-                        _ => (v, None),
-                    }
-                } else {
-                    (record.versions.clone(), None)
                 }
+                let (v, proj) =
+                    crate::compile_lenient(&record.snapshot, catalog, &record.id, &lenient_svm);
+                strict_compiled = false;
+                match proj {
+                    crate::Projection::Compiled { authorizations } => (v, Some(authorizations), None),
+                    other => (v, None, Some(other)),
+                }
+            } else {
+                (record.versions.clone(), None, None)
             }
-        };
+        }
+    };
 
     if let Some(grants) = grants {
         let scope_id = record.snapshot.scope_id().unwrap_or_default();
@@ -2626,7 +2629,8 @@ fn evaluate_chunk(
             });
         }
     } else {
-        let reason = match &record.projection {
+        let failed = failure_projection.as_ref().unwrap_or(&record.projection);
+        let reason = match failed {
             crate::Projection::Unsupported { reason }
             | crate::Projection::Incomplete { reason }
             | crate::Projection::Invalid { reason } => reason.clone(),
